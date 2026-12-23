@@ -16,6 +16,8 @@
 #include "net_dns.h"
 #include "net_tnfs.h"
 #include "net_telnet.h"
+#include "net_ws.h"
+#include "rpi/hwrng.h"
 #include "wifi/lwip_util.h"
 #include "config.h"
 #include "wifi/wifi_lwip.h"
@@ -37,8 +39,13 @@ static func_ptr  g_poll;
 static service_command_fn g_cmd;
 static int       g_nirq_asserted;
 uint64_t         g_now_us;        /* the mock system clock (see stubs/rpi/systimer.h) */
+int              g_rng_fail;      /* the mock RNG (see stubs/rpi/hwrng.h) */
+uint32_t         g_rng_next;
 
 void Pi1MHz_MemoryWrite(uint32_t addr, uint8_t data) { g_reg[addr & 0xffu] = data; }
+static callback_func_ptr g_fred[256];
+void Pi1MHz_Register_Memory(unsigned int access, unsigned int addr, callback_func_ptr f)
+{ (void)access; g_fred[addr & 0xffu] = f; }
 void Pi1MHz_Register_Poll(func_ptr f, const char *name) { (void)name; g_poll = f; }
 void Pi1MHz_nIRQ_ASSERT(uint8_t src) { (void)src; g_nirq_asserted = 1; }
 void Pi1MHz_nIRQ_CLEAR (uint8_t src) { (void)src; g_nirq_asserted = 0; }
@@ -73,6 +80,7 @@ static struct altcp_pcb *g_last_pcb;
 static int   g_force_new_null;
 static u16_t g_default_sndbuf = 4096u;
 static err_t g_connect_ret = ERR_OK;
+static int   g_writes_left = -1; /* altcp_write answers ERR_MEM after this many */
 static uint8_t g_tx[65536];
 static uint32_t g_tx_len;
 
@@ -116,6 +124,8 @@ err_t altcp_write(struct altcp_pcb *c, const void *d, u16_t len, u8_t fl)
    (void)fl;
    if (c->t_write_err != ERR_OK) return c->t_write_err;
    if (c->t_write_max != 0u && len > c->t_write_max) return ERR_MEM;   /* heap short */
+   if (g_writes_left == 0) return ERR_MEM;
+   if (g_writes_left > 0) g_writes_left--;
    if (g_tx_len + len <= sizeof g_tx) { memcpy(g_tx + g_tx_len, d, len); g_tx_len += len; }
    return ERR_OK;
 }
@@ -346,6 +356,13 @@ static uint8_t issue(uint8_t cmd, unsigned h)
    return g_reg[RES];
 }
 
+/* The event registers, as the Beeb sees them. */
+#define EV 0x18u
+static uint8_t ev(unsigned reg) { return g_reg[EV + reg]; }
+static void ev_write(unsigned reg, uint8_t v) { g_fred[EV + reg](((EV + reg) << 8) | v); }
+static uint8_t irq_mode(unsigned h, uint8_t mode)
+{ jwr8(CP(h) + 1u, mode); return issue(NET_CMD_IRQ, h); }
+
 static void world_reset(void)
 {
    /* Do NOT free pcbs here: the net_h handle table (static in net_service.c)
@@ -358,7 +375,7 @@ static void world_reset(void)
    g_tx_len = 0; g_kicks = 0; g_force_new_null = 0;
    g_default_sndbuf = 4096u; g_connect_ret = ERR_OK; g_dns_sync = 0;
    g_net_enable = "1"; g_ctx.address_ready = true;
-   net_service_init(3u, 0u);
+   net_service_init(3u, EV);
    g_poll();                 /* clear the initial reset_pending */
 }
 
@@ -400,6 +417,70 @@ static uint32_t recv_all(unsigned h, uint8_t *out, uint32_t want, uint8_t *res)
       total += got;
    }
 }
+
+/* ---- WebSocket helpers: handle 0 on 1.2.3.4 ------------------------------ */
+static void ws_url(const char *url) { strcpy((char *)&Pi1MHz->JIM_ram[CP(0) + 2u], url); }
+static void ws_rx(const void *data, u16_t len)
+{
+   struct pbuf *p = make_pbuf_split(data, len, 5u);
+   (void)present(g_last_pcb, &p);
+   if (p != NULL) pbuf_free(p);
+}
+static uint8_t ws_recv_cmd(unsigned h, uint32_t dst, uint32_t max)
+{
+   jwr24(CP(h) + 1u, max); jwr32(CP(h) + 4u, dst);
+   return issue(NET_CMD_WS_RECV, h);
+}
+static uint8_t ws_send_cmd(unsigned h, uint32_t src, uint32_t len, uint8_t type)
+{
+   jwr24(CP(h) + 1u, len); jwr32(CP(h) + 4u, src); jwr8(CP(h) + 8u, type);
+   return issue(NET_CMD_WS_SEND, h);
+}
+/* The payload of the short frame at g_tx[at]. */
+static bool ws_unmask(uint32_t at, uint8_t *out, uint32_t len)
+{
+   if (at + 6u + len > g_tx_len || g_tx[at + 1u] != (0x80u | len)) return false;
+   for (uint32_t i = 0; i < len; i++) out[i] = g_tx[at + 6u + i] ^ g_tx[at + 2u + (i & 3u)];
+   return true;
+}
+/* The server's 101 for the key made when the mock RNG stood at `seed`, with
+   more bytes in the same segment. */
+static void ws_accept(uint32_t seed, const void *more, u16_t len)
+{
+   ws_ctx_t ws;
+   uint8_t  random[16];
+   char     key[WS_KEY_LEN + 1u], resp[400];
+   uint32_t keep = g_rng_next;
+   int      n;
+   g_rng_next = seed;
+   for (unsigned i = 0; i < 16u; i += 4u) { uint32_t w; hwrng_word(&w, 0u); memcpy(random + i, &w, 4); }
+   g_rng_next = keep;
+   ws_start(&ws, random, key);
+   n = snprintf(resp, sizeof resp, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", ws.accept);
+   memcpy(resp + n, more, len);
+   ws_rx(resp, (u16_t)((u16_t)n + len));
+}
+/* As far as the request sent. */
+static void ws_begin_here(uint32_t seed)
+{
+   g_tx_len = 0u; g_rng_next = seed;
+   ws_url("WS://1.2.3.4/");
+   (void)issue(NET_CMD_URL_OPEN, 0);
+   g_last_pcb->connected(g_last_pcb->arg, g_last_pcb, ERR_OK);
+   (void)issue(NET_CMD_URL_OPEN, 0);
+}
+static void ws_begin(uint32_t seed) { world_reset(); ws_begin_here(seed); }
+static void ws_open_ok_quiet(void)
+{
+   world_reset();                       /* its teardown uses the last pcb... */
+   for (int i = 0; i < g_npcbs; i++) free(g_pcbs[i]);
+   g_npcbs = 0; g_last_pcb = NULL;
+   ws_begin_here(9u);
+   ws_accept(9u, "", 0u);
+   (void)issue(NET_CMD_URL_OPEN, 0);
+}
+static void ws_open_ok(void) { ws_open_ok_quiet(); CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_OK, "ws open"); }
 
 int main(void)
 {
@@ -1759,7 +1840,7 @@ int main(void)
 
          /* random command block for handle h, then dispatch it */
          for (int b = 0; b < 40; b++) Pi1MHz->JIM_ram[CP(h) + (uint32_t)b] = RND();
-         Pi1MHz->JIM_ram[CP(h)] = (uint8_t)(45u + (RND() % 20u));  /* a net command */
+         Pi1MHz->JIM_ram[CP(h)] = (uint8_t)(45u + (RND() % 24u));  /* a net command */
          g_cmd(CP(h), RES, (uint8_t)(RND() & 0x0Fu));
          g_poll();
 
@@ -1812,6 +1893,390 @@ int main(void)
       /* Do NOT free g_pcbs here: the handle table still points at the last
          pcb; the final suite cleanup (after the last world_reset) frees it. */
       CHECK(1, "TELNET filter survived random chained segments (no crash / UB / leak)");
+   }
+
+   printf("== N: device - WebSocket (WS: scheme, commands 66-68) ==\n");
+   {
+      const uint32_t BUF = 0x20000u;      /* host buffer, DISC_RAM_BASE is 0 here */
+      uint8_t  msg[8];
+
+      /* the opening handshake, one poll at a time */
+      world_reset();
+      memcpy(&Pi1MHz->JIM_ram[BUF], "Authorization: Bearer t\r\n", 25);
+      jwr24(CP(0) + 1u, 25u); jwr32(CP(0) + 4u, BUF);
+      CHECK(issue(NET_CMD_WS_HEADERS, 0) == NET_OK, "ws_headers taken");
+      g_rng_next = 7u; ws_url("WS://1.2.3.4:8765/chat");
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_PENDING, "url_open WS: connecting");
+      g_last_pcb->connected(g_last_pcb->arg, g_last_pcb, ERR_OK);
+      g_rng_fail = 1;
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_PENDING && g_tx_len == 0u, "no random numbers yet: nothing sent");
+      g_rng_fail = 0;
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_PENDING, "connected: still pending");
+      g_tx[g_tx_len] = 0u;
+      CHECK(strncmp((char *)g_tx, "GET /chat HTTP/1.1\r\nHost: 1.2.3.4:8765\r\n", 40) == 0
+            && strstr((char *)g_tx, "Sec-WebSocket-Version: 13\r\nAuthorization: Bearer t\r\n\r\n") != NULL
+            && strcmp((char *)g_tx + g_tx_len - 4u, "\r\n\r\n") == 0, "request sent, with the extra header");
+      {
+         uint32_t n = g_tx_len;
+         CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_PENDING && g_tx_len == n, "asked again: not sent twice");
+      }
+      CHECK(ws_send_cmd(0, BUF, 1u, 1u) == NET_ERR_NOTOPEN, "ws_send before it is open refused");
+      ws_url("WS://1.2.3.4:8765/chat");
+      ws_accept(7u, "\x81\x02hi", 4u);
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_OK, "101 -> open");
+      CHECK(ws_recv_cmd(0, BUF, 100u) == NET_OK && jrd24(CP(0) + 1u) == 2u
+            && jrd8(CP(0) + 8u) == NET_WS_TEXT && jrd8(CP(0) + 9u) == 0u
+            && memcmp(&Pi1MHz->JIM_ram[BUF], "hi", 2) == 0, "a message that came with the 101");
+      CHECK(ws_recv_cmd(0, BUF, 100u) == NET_OK && jrd24(CP(0) + 1u) == 0u
+            && jrd8(CP(0) + 8u) == NET_WS_NONE && jrd8(CP(0) + 9u) == 0u, "then nothing waiting");
+
+      /* message boundaries */
+      ws_rx("\x82\x03" "abc\x81\x02" "de\x82\x00", 11u);
+      (void)ws_recv_cmd(0, BUF, 100u);
+      CHECK(jrd24(CP(0) + 1u) == 3u && jrd8(CP(0) + 8u) == NET_WS_BINARY, "two messages are not run together");
+      (void)ws_recv_cmd(0, BUF, 1u);
+      CHECK(jrd24(CP(0) + 1u) == 1u && jrd8(CP(0) + 8u) == NET_WS_TEXT
+            && jrd8(CP(0) + 9u) == NET_WS_MORE, "a short buffer: part, and more to come");
+      (void)ws_recv_cmd(0, BUF, 1u);
+      CHECK(jrd24(CP(0) + 1u) == 1u && Pi1MHz->JIM_ram[BUF] == 'e' && jrd8(CP(0) + 9u) == 0u, "the rest");
+      (void)ws_recv_cmd(0, BUF, 1u);
+      CHECK(jrd24(CP(0) + 1u) == 0u && jrd8(CP(0) + 8u) == NET_WS_BINARY && jrd8(CP(0) + 9u) == 0u,
+            "an empty message is a message");
+      ws_rx("\x01\x01x", 3u);
+      (void)ws_recv_cmd(0, BUF, 9u);
+      CHECK(jrd24(CP(0) + 1u) == 1u && jrd8(CP(0) + 9u) == NET_WS_MORE, "first fragment");
+      (void)ws_recv_cmd(0, BUF, 9u);
+      CHECK(jrd24(CP(0) + 1u) == 0u && jrd8(CP(0) + 8u) == NET_WS_TEXT && jrd8(CP(0) + 9u) == NET_WS_MORE,
+            "the next has not come: 0 bytes, still more");
+      ws_rx("\x80\x01y", 3u);
+      (void)ws_recv_cmd(0, BUF, 9u);
+      CHECK(jrd24(CP(0) + 1u) == 1u && Pi1MHz->JIM_ram[BUF] == 'y' && jrd8(CP(0) + 8u) == NET_WS_TEXT
+            && jrd8(CP(0) + 9u) == 0u, "last fragment");
+      ws_rx("\x81\x02gh\x81\x01i", 7u);
+      jwr24(CP(0) + 1u, 50u); jwr32(CP(0) + 4u, BUF);
+      CHECK(issue(NET_CMD_URL_READ, 0) == NET_OK && jrd24(CP(0) + 1u) == 3u
+            && memcmp(&Pi1MHz->JIM_ram[BUF], "ghi", 3) == 0, "url_read gives payload only, run together");
+      jwr24(CP(0) + 1u, 50u); jwr32(CP(0) + 4u, BUF);
+      CHECK(issue(NET_CMD_RECV, 0) == NET_ERR_NOTOPEN, "plain recv refused");
+      jwr24(CP(0) + 1u, 1u); jwr32(CP(0) + 4u, BUF); g_tx_len = 0u;
+      CHECK(issue(NET_CMD_SEND, 0) == NET_ERR_NOTOPEN && g_tx_len == 0u, "plain send refused");
+
+      /* sending */
+      memcpy(&Pi1MHz->JIM_ram[BUF], "Hello", 5);
+      CHECK(ws_send_cmd(0, BUF, 5u, NET_WS_TEXT) == NET_OK, "ws_send");
+      CHECK(g_tx_len == 11u && g_tx[0] == 0x81u && g_tx[1] == 0x85u && ws_unmask(0u, msg, 5u)
+            && memcmp(msg, "Hello", 5) == 0, "one masked text frame on the wire");
+      CHECK(ws_send_cmd(0, BUF, 5u, 3u) == NET_ERR_PARAM, "an unknown type refused");
+      g_tx_len = 0u;
+      CHECK(ws_send_cmd(0, BUF, 0u, NET_WS_BINARY) == NET_OK && g_tx_len == 6u && g_tx[0] == 0x82u,
+            "an empty message can be sent");
+      g_tx_len = 0u; jwr24(CP(0) + 1u, 5u); jwr32(CP(0) + 4u, BUF);
+      CHECK(issue(NET_CMD_URL_WRITE, 0) == NET_OK && jrd24(CP(0) + 1u) == 5u && g_tx_len == 11u
+            && g_tx[0] == 0x81u, "url_write sends a text message");
+
+      /* a message larger than the send buffer, with a ping in the middle */
+      for (uint32_t i = 0; i < 3000u; i++) Pi1MHz->JIM_ram[BUF + i] = (uint8_t)(i * 3u);
+      g_tx_len = 0u;
+      g_last_pcb->t_sndbuf = 101u;      /* so that pieces do not start on a mask boundary */
+      CHECK(ws_send_cmd(0, BUF, 3000u, NET_WS_BINARY) == NET_OK, "stub send buffer never fills");
+      g_tx_len = 0u; g_writes_left = 1;
+      CHECK(ws_send_cmd(0, BUF, 3000u, NET_WS_BINARY) == NET_PENDING && g_tx_len == 8u, "send buffer full: pending");
+      g_writes_left = -1;
+      ws_rx("\x89\x01p", 3u);
+      CHECK(g_tx_len == 8u, "a ping meanwhile is not answered inside the message");
+      g_writes_left = 3;
+      CHECK(ws_send_cmd(0, BUF, 2999u, NET_WS_BINARY) == NET_ERR_PARAM, "another length refused");
+      CHECK(ws_send_cmd(0, BUF, 3000u, NET_WS_BINARY) == NET_PENDING && g_tx_len > 8u && g_tx_len < 3008u,
+            "asked again: some more");
+      g_writes_left = -1;
+      CHECK(ws_send_cmd(0, BUF, 3000u, NET_WS_BINARY) == NET_OK, "and the end");
+      {
+         static uint8_t got[3000];
+         bool ok = g_tx_len == 3008u + 7u && memcmp(g_tx, "\x82\xfe\x0b\xb8", 4) == 0;
+         for (uint32_t i = 0; i < 3000u; i++) got[i] = g_tx[8u + i] ^ g_tx[4u + (i & 3u)];
+         CHECK(ok && memcmp(got, &Pi1MHz->JIM_ram[BUF], 3000) == 0, "it arrives whole");
+         CHECK(ok && g_tx[3008] == 0x8Au && g_tx[3009] == 0x81u && (g_tx[3014] ^ g_tx[3010]) == 'p',
+               "followed by the pong");
+      }
+      g_last_pcb->t_sndbuf = 0u; g_tx_len = 0u;
+      ws_rx("\x89\x01q", 3u);
+      CHECK(g_tx_len == 0u, "a ping with the send buffer full waits");
+      g_last_pcb->t_sndbuf = 4096u;
+      g_last_pcb->sent(g_last_pcb->arg, g_last_pcb, 1u);
+      CHECK(g_tx_len == 7u && g_tx[0] == 0x8Au, "and is answered when there is room");
+
+      /* the server closes */
+      g_tx_len = 0u;
+      ws_rx("\x81\x01z\x88\x02\x03\xe9", 7u);
+      CHECK(g_tx_len == 8u && g_tx[0] == 0x88u && ws_unmask(0u, msg, 2u) && msg[0] == 3u && msg[1] == 0xE9u,
+            "its Close is answered with the same code");
+      CHECK(ws_recv_cmd(0, BUF, 9u) == NET_OK && jrd24(CP(0) + 1u) == 1u, "what came before it can be read");
+      CHECK(ws_recv_cmd(0, BUF, 9u) == NET_EOF && jrd8(CP(0) + 10u) == 0xE9u && jrd8(CP(0) + 11u) == 3u,
+            "then EOF, with the code");
+      CHECK(ws_send_cmd(0, BUF, 5u, 1u) == NET_ERR_TCP_CLOSED, "sending is over");
+      g_tx_len = 0u;
+      CHECK(issue(NET_CMD_URL_CLOSE, 0) == NET_OK && g_tx_len == 0u, "closing sends no second Close");
+
+      /* other ends */
+      ws_open_ok();
+      g_tx_len = 0u;
+      CHECK(issue(NET_CMD_URL_CLOSE, 0) == NET_OK && g_tx_len == 8u && ws_unmask(0u, msg, 2u)
+            && msg[0] == 3u && msg[1] == 0xE8u, "url_close says goodbye, 1000");
+      ws_open_ok();
+      g_last_pcb->recv(g_last_pcb->arg, g_last_pcb, NULL, ERR_OK);
+      CHECK(ws_recv_cmd(0, BUF, 9u) == NET_EOF && jrd8(CP(0) + 10u) == 0xEEu && jrd8(CP(0) + 11u) == 3u,
+            "a connection dropped without a Close: EOF, 1006");
+      ws_open_ok();
+      g_tx_len = 0u; ws_rx("\x81\x01k\x83\x00", 5u);
+      CHECK(g_tx_len == 8u && ws_unmask(0u, msg, 2u) && msg[1] == 0xEAu, "a bad frame: Close 1002 sent");
+      CHECK(ws_recv_cmd(0, BUF, 9u) == NET_OK && jrd24(CP(0) + 1u) == 1u
+            && ws_recv_cmd(0, BUF, 9u) == NET_ERR_WS, "what came before it can be read, then the error");
+
+      /* the handshake going wrong */
+      ws_begin(9u);
+      ws_rx("HTTP/1.1 403 Forbidden\r\n\r\n", 26u);
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_ERR_HTTP_STATUS, "403 -> HTTP status error");
+      (void)issue(NET_CMD_URL_STATUS, 0);
+      CHECK(jrd8(CP(0) + 7u) == (403u & 0xFFu) && jrd8(CP(0) + 8u) == 1u, "url_status has the 403");
+      ws_begin(9u); ws_accept(10u, "", 0u);
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_ERR_WS, "the accept for another key -> WS error");
+      ws_begin(9u); g_last_pcb->recv(g_last_pcb->arg, g_last_pcb, NULL, ERR_OK);
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_ERR_TCP_CLOSED, "hung up on -> closed");
+      ws_begin(9u); g_now_us += 14000000u;
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_PENDING, "14 s of silence: waiting");
+      g_now_us += 2000000u;
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_ERR_TCP_TIMEOUT, "16 s: timed out");
+
+      /* headers */
+      world_reset();
+      memcpy(&Pi1MHz->JIM_ram[BUF], "A: b\r\n\r\n", 8);
+      jwr24(CP(0) + 1u, 8u); jwr32(CP(0) + 4u, BUF);
+      CHECK(issue(NET_CMD_WS_HEADERS, 0) == NET_ERR_PARAM, "headers with a blank line refused");
+      jwr24(CP(0) + 1u, NET_WS_HEADERS_MAX + 1u);
+      CHECK(issue(NET_CMD_WS_HEADERS, 0) == NET_ERR_PARAM, "too many headers refused");
+      jwr24(CP(0) + 1u, 6u);
+      CHECK(issue(NET_CMD_WS_HEADERS, 0) == NET_OK, "headers taken");
+      (void)issue(NET_CMD_URL_CLOSE, 0);
+      ws_begin_here(9u); g_tx[g_tx_len] = 0u;
+      CHECK(strstr((char *)g_tx, "A: b") == NULL, "close drops them");
+
+      /* flow control: the window reopens as the Beeb reads, and not before */
+      ws_open_ok();
+      {
+         static uint8_t f[TCP_WND];
+         struct pbuf *p;
+         uint32_t was = g_last_pcb->t_recved, got = 0u;
+         memcpy(f, "\x82\x7e\xfa\xec", 4);        /* a whole window: 64236 + 4 */
+         for (uint32_t i = 4u; i < sizeof f; i++) f[i] = (uint8_t)(i * 5u);
+         for (uint32_t off = 0u; off < sizeof f; off += TCP_MSS) {
+            p = make_pbuf(f + off, TCP_MSS);
+            CHECK(present(g_last_pcb, &p) == ERR_OK, "a window of segments is never refused");
+         }
+         CHECK(g_last_pcb->t_recved == was, "and stays shut while nothing is read");
+         (void)ws_recv_cmd(0, BUF, 5000u);
+         CHECK(g_last_pcb->t_recved == was + 5004u, "opens by what is read");
+         got = jrd24(CP(0) + 1u);
+         (void)ws_recv_cmd(0, BUF + got, 100000u);
+         CHECK(got + jrd24(CP(0) + 1u) == 64236u && memcmp(&Pi1MHz->JIM_ram[BUF], f + 4, 64236) == 0,
+               "and it all arrives");
+         CHECK(g_last_pcb->t_recved == was + TCP_WND, "the window is open again");
+         ws_rx("\x89\x01p", 3u);
+         CHECK(g_last_pcb->t_recved == was + TCP_WND + 3u, "a ping never holds it");
+         ws_rx("\x81\x01p", 3u);
+         { struct altcp_pcb *pcb = g_last_pcb;
+           (void)issue(NET_CMD_URL_CLOSE, 0);
+           CHECK(pcb->t_recved == was + TCP_WND + 6u, "closing gives back what was not read"); }
+      }
+
+      /* secure by scheme */
+      world_reset(); g_rng_next = 9u;
+      strcpy((char *)&Pi1MHz->JIM_ram[CP(0) + 2u], "WSS://1.2.3.4/");
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_ERR_UNSUPPORTED && g_tx_len == 0u,
+            "WSS: in a build without TLS fails, never falls back to plain");
+   }
+
+   printf("== events ==\n");
+   {
+      const uint32_t BUF = 0x20000u;
+      world_reset();
+      CHECK(ev(NET_EV_ID) == NET_EV_ID_VALUE && ev(NET_EV_PENDING) == 0u && ev(NET_EV_IRQ) == 0u,
+            "registers there, and clear");
+      CHECK(irq_mode(0, NET_IRQ_EVENTS) == NET_OK && ev(NET_EV_PENDING) == 0u, "interrupts on, before the open");
+      ws_begin_here(9u);
+      CHECK(ev(NET_EV_PENDING) == 1u && ev(NET_EV_IRQ) == 1u && g_nirq_asserted, "connected: an event and nIRQ");
+      ev_write(NET_EV_IRQ, 1u);
+      CHECK(ev(NET_EV_IRQ) == 0u && !g_nirq_asserted && ev(NET_EV_PENDING) == 1u,
+            "the handler's write drops nIRQ and leaves the program's bit");
+      ev_write(NET_EV_PENDING, 0xFEu);
+      CHECK(ev(NET_EV_PENDING) == 1u, "writing 0 leaves a bit");
+      ev_write(NET_EV_PENDING, 1u);
+      CHECK(ev(NET_EV_PENDING) == 0u, "writing 1 clears it");
+      ws_accept(9u, "", 0u); g_poll();
+      CHECK(ev(NET_EV_IRQ) == 1u, "the server's 101: an event");
+      ev_write(NET_EV_IRQ, 1u); ev_write(NET_EV_PENDING, 1u);
+      ws_url("WS://1.2.3.4/");
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_OK && ev(NET_EV_PENDING) == 0u, "the open itself is not one");
+      ws_rx("\x89\x01p", 3u); g_poll();
+      CHECK(ev(NET_EV_PENDING) == 0u, "nor is a ping");
+      ws_rx("\x81\x02hi", 4u); g_poll();
+      CHECK(ev(NET_EV_PENDING) == 1u && g_nirq_asserted, "a message is");
+      ev_write(NET_EV_IRQ, 1u); ev_write(NET_EV_PENDING, 1u); g_poll(); g_poll();
+      CHECK(!g_nirq_asserted && ev(NET_EV_PENDING) == 0u, "once, though it is still unread");
+      ws_rx("\x81\x02ho", 4u); g_poll();
+      CHECK(g_nirq_asserted, "the next is another");
+      ev_write(NET_EV_IRQ, 1u); ev_write(NET_EV_PENDING, 1u);
+      (void)ws_recv_cmd(0, BUF, 9u); (void)ws_recv_cmd(0, BUF, 9u);
+      CHECK(ev(NET_EV_PENDING) == 0u, "reading them is not");
+
+      /* room to send */
+      g_writes_left = 2;
+      CHECK(ws_send_cmd(0, BUF, 3000u, NET_WS_BINARY) == NET_PENDING && ev(NET_EV_PENDING) == 0u, "send buffer full");
+      g_writes_left = -1;
+      g_last_pcb->sent(g_last_pcb->arg, g_last_pcb, 100u); g_poll();
+      CHECK(ev(NET_EV_PENDING) == 1u, "room for more: an event");
+      ev_write(NET_EV_PENDING, 1u); ev_write(NET_EV_IRQ, 1u);
+      CHECK(ws_send_cmd(0, BUF, 3000u, NET_WS_BINARY) == NET_OK, "the rest goes");
+      g_last_pcb->sent(g_last_pcb->arg, g_last_pcb, 100u); g_poll();
+      CHECK(ev(NET_EV_PENDING) == 0u, "with nothing left to send, no event");
+
+      /* nobody answers the interrupt */
+      ws_rx("\x81\x01x", 3u); g_poll();
+      g_now_us += 900000u; g_poll();
+      CHECK(g_nirq_asserted, "unanswered for 0.9 s: nIRQ still held");
+      g_now_us += 200000u; g_poll();
+      CHECK(!g_nirq_asserted && ev(NET_EV_IRQ) == 0u && ev(NET_EV_PENDING) == 1u, "1.1 s: let go, the event kept");
+      ev_write(NET_EV_PENDING, 1u); ws_rx("\x81\x01y", 3u); g_poll();
+      CHECK(!g_nirq_asserted && ev(NET_EV_PENDING) == 1u, "and that handle interrupts no more");
+      (void)irq_mode(0, NET_IRQ_EVENTS); ev_write(NET_EV_IRQ, 1u);
+      ws_rx("\x88\x00", 2u); g_poll();
+      CHECK(g_nirq_asserted, "until asked again: the server's close, an event");
+      (void)issue(NET_CMD_URL_CLOSE, 0);
+      CHECK(!g_nirq_asserted && ev(NET_EV_PENDING) == 0u, "closing drops what is left");
+      ws_begin_here(9u);
+      CHECK(ev(NET_EV_PENDING) == 1u && ev(NET_EV_IRQ) == 0u && !g_nirq_asserted,
+            "the next user of the handle gets no interrupts unasked");
+
+      /* what happened */
+      #define KINDS() (ev(NET_EV_OPENED) | ev(NET_EV_MESSAGE) << 1 | ev(NET_EV_CLOSED) << 2 | ev(NET_EV_FAILED) << 3)
+      #define DONE(reg) ev_write((reg), 1u)
+      world_reset(); (void)irq_mode(0, NET_IRQ_EVENTS);
+      ws_begin_here(9u);
+      CHECK(KINDS() == 0u, "connected, not yet opened");
+      ws_accept(9u, "\x81\x01" "a\x81", 4u); g_poll();
+      CHECK(KINDS() == 3u && g_nirq_asserted, "the Pi finishes the open by itself, with a message already there");
+      DONE(NET_EV_OPENED); DONE(NET_EV_MESSAGE); ev_write(NET_EV_IRQ, 1u);
+      CHECK(KINDS() == 0u, "each cleared by writing it back");
+      ws_rx("\x01", 1u); g_poll();
+      CHECK(ev(NET_EV_MESSAGE) == 1u, "one waits already: said again");
+      DONE(NET_EV_MESSAGE); ev_write(NET_EV_IRQ, 1u);
+      ws_rx("b\x81\x01" "c", 4u); g_poll(); DONE(NET_EV_MESSAGE); ev_write(NET_EV_IRQ, 1u);
+      (void)ws_recv_cmd(0, BUF, 9u);
+      CHECK(ev(NET_EV_MESSAGE) == 1u && !g_nirq_asserted, "reading one of three: another is waiting, no interrupt");
+      DONE(NET_EV_MESSAGE); (void)ws_recv_cmd(0, BUF, 9u);
+      CHECK(ev(NET_EV_MESSAGE) == 1u, "two of three: one more");
+      (void)ws_recv_cmd(0, BUF, 9u);
+      CHECK(ev(NET_EV_MESSAGE) == 0u, "the last read takes it away");
+      ws_rx("\x01\x02xy", 4u); g_poll();
+      CHECK(ev(NET_EV_MESSAGE) == 0u, "half of a message is not one");
+      ws_rx("\x80\x04zz", 4u); g_poll();
+      CHECK(ev(NET_EV_MESSAGE) == 0u, "nor with its last frame begun");
+      ws_rx("zz", 2u); g_poll();
+      CHECK(ev(NET_EV_MESSAGE) == 1u, "all of it is");
+      DONE(NET_EV_MESSAGE); (void)ws_recv_cmd(0, BUF, 1u);
+      CHECK(ev(NET_EV_MESSAGE) == 1u, "read in part: the rest is waiting");
+      ws_rx("\x88\x00", 2u); g_poll();
+      CHECK(KINDS() == 6u, "closed, with the rest still to read");
+      DONE(NET_EV_CLOSED); ev_write(NET_EV_IRQ, 1u); g_poll();
+      CHECK(ev(NET_EV_CLOSED) == 0u && !g_nirq_asserted, "closed once");
+      (void)issue(NET_CMD_URL_CLOSE, 0);
+      CHECK(KINDS() == 0u, "closing the handle drops them");
+
+      (void)irq_mode(0, NET_IRQ_EVENTS); ws_begin_here(9u); ev_write(NET_EV_IRQ, 1u);
+      ws_rx("HTTP/1.1 403 No\r\n\r\n", 19u); g_poll();
+      CHECK(KINDS() == 8u && g_nirq_asserted, "refused: failed, and not closed");
+      ws_url("WS://1.2.3.4/");
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_ERR_HTTP_STATUS, "the reason is there for the asking");
+      (void)issue(NET_CMD_URL_CLOSE, 0);
+      (void)irq_mode(0, NET_IRQ_EVENTS); ws_begin_here(9u); ev_write(NET_EV_IRQ, 1u);
+      g_now_us += 16000000u; g_poll();
+      CHECK(KINDS() == 8u && g_nirq_asserted, "no answer: failed");
+      (void)issue(NET_CMD_URL_CLOSE, 0);
+      ws_begin_here(9u);
+      g_now_us += 16000000u; g_poll();
+      CHECK(KINDS() == 0u, "without event interrupts an open waits to be re-issued");
+
+      /* two handles */
+      world_reset(); connect_handle(2);
+      { struct altcp_pcb *two = g_last_pcb;
+        struct pbuf *p;
+        connect_handle(5);
+        ev_write(NET_EV_PENDING, 0xFFu);
+        (void)irq_mode(5, NET_IRQ_EVENTS);
+        CHECK(ev(NET_EV_IRQ) == 0x20u, "asking on an open handle: an event at once");
+        ev_write(NET_EV_IRQ, 0xFFu); ev_write(NET_EV_PENDING, 0xFFu);
+        p = make_pbuf("abc", 3u); (void)present(two, &p); g_poll();
+        CHECK(ev(NET_EV_PENDING) == 4u && !g_nirq_asserted, "handle 2 did not ask: PENDING only");
+        (void)irq_mode(0, NET_IRQ_LEVEL);
+        CHECK(g_nirq_asserted && ev(NET_EV_IRQ) == 0u, "the older level mode still works");
+        g_last_pcb->recv(g_last_pcb->arg, g_last_pcb, NULL, ERR_OK); g_poll();
+        CHECK(ev(NET_EV_IRQ) == 0x20u && ev(NET_EV_PENDING) == 0x24u, "a FIN on handle 5: an event");
+        ev_write(NET_EV_IRQ, 0x20u);
+        CHECK(g_nirq_asserted, "the level is not the handler's to clear");
+        (void)irq_mode(5, NET_IRQ_OFF);
+        CHECK(!g_nirq_asserted, "off");
+      }
+      net_service_init(3u, 0u); g_poll();
+      CHECK(irq_mode(0, NET_IRQ_EVENTS) == NET_ERR_UNSUPPORTED, "without registers, no event interrupts");
+   }
+
+   printf("== fuzz: WebSocket over random segments and reads ==\n");
+   {
+      uint32_t s = 0x51ED270Bu;
+      bool     ok = true;
+      #define RND() (s = s * 1103515245u + 12345u, (uint8_t)(s >> 17))
+      for (int it = 0; it < 1000; it++) {
+         /* A stream of valid messages, cut anywhere and read in odd sizes, must
+            come back as the same messages; every so often it is noise instead. */
+         static uint8_t wire[6000], want[6000], back[6000];
+         uint32_t nw = 0u, np = 0u, nb = 0u, msgs = 0u, done = 0u, off = 0u;
+         bool noise = (it & 7) == 7;
+         ws_open_ok_quiet();
+         uint32_t acked = g_last_pcb->t_recved;
+         while (nw < 1500u) {
+            uint32_t parts = 1u + (RND() & 3u);
+            for (uint32_t k = 0; k < parts; k++) {
+               uint32_t n = (RND() & 7u) ? RND() % 126u : 126u + RND();
+               if ((RND() & 7u) == 0u) { wire[nw++] = 0x89u; wire[nw++] = 1u; wire[nw++] = RND(); }
+               wire[nw++] = (uint8_t)((k + 1u == parts ? 0x80u : 0u) | (k == 0u ? 2u : 0u));
+               if (n < 126u) wire[nw++] = (uint8_t)n;
+               else { wire[nw++] = 126u; wire[nw++] = (uint8_t)(n >> 8); wire[nw++] = (uint8_t)n; }
+               while (n-- != 0u) { uint8_t b = RND(); wire[nw++] = b; want[np++] = b; }
+            }
+            msgs++;
+         }
+         if (noise) for (int k = 0; k < 20; k++) { uint32_t at = RND() * 6u; wire[at % nw] = RND(); }
+         for (int spin = 0; spin < 20000; spin++) {
+            uint8_t r;
+            if (off < nw && (RND() & 1u)) {
+               uint32_t n = 1u + (((uint32_t)RND() << 1) % 500u);
+               if (n > nw - off) n = nw - off;
+               struct pbuf *p = make_pbuf_split(wire + off, (u16_t)n, (u16_t)(1u + RND()));
+               if (present(g_last_pcb, &p) == ERR_MEM) pbuf_free(p); else off += n;
+            }
+            r = ws_recv_cmd(0, 0x20000u, 1u + RND());
+            if (r != NET_OK) break;
+            uint32_t got = jrd24(CP(0) + 1u);
+            if (nb + got > sizeof back) { ok = false; break; }
+            memcpy(back + nb, &Pi1MHz->JIM_ram[0x20000u], got);
+            nb += got;
+            if (jrd8(CP(0) + 8u) == NET_WS_NONE) { if (off == nw) break; }
+            else if (jrd8(CP(0) + 9u) == 0u) done++;
+         }
+         if (!noise && (nb != np || memcmp(back, want, np) != 0 || done != msgs
+                        || g_last_pcb->t_recved - acked != nw)) ok = false;
+      }
+      #undef RND
+      CHECK(ok, "valid messages arrive intact and separate; noise does no harm");
    }
 
    printf("== fuzz: TNFS reply parser over random datagrams ==\n");

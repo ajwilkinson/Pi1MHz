@@ -18,6 +18,11 @@ typedef void (*func_ptr)(void);
 typedef struct { uint8_t JIM_ram[TEST_JIM_SIZE]; } Pi1MHz_t;
 extern Pi1MHz_t *Pi1MHz;
 
+typedef void (*callback_func_ptr)(unsigned int gpio);
+#define WRITE_FRED 0u
+#define GET_DATA(gpio) ((uint8_t)(gpio))
+#define GET_ADDR(gpio) ((gpio) >> 8)
+void Pi1MHz_Register_Memory(unsigned int access, unsigned int addr, callback_func_ptr f);
 void Pi1MHz_MemoryWrite(uint32_t addr, uint8_t data);
 void Pi1MHz_Register_Poll(func_ptr function_ptr, const char *name);
 void Pi1MHz_nIRQ_ASSERT(uint8_t src);

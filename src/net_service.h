@@ -16,7 +16,8 @@
   like the AUN TX/TX_POLL and FAT idioms.
 
   Implemented here: raw TCP/UDP sockets + DNS + listen/accept (45-57), and the
-  N: device verbs (60-64) with TCP/HTTP/UDP/TNFS/TELNET adapters.
+  N: device verbs (60-64) with TCP/HTTP/UDP/TNFS/TELNET/WS adapters, and the
+  WebSocket verbs (66-68).
 
   ---- Command block layout (offsets from the page-aligned command pointer,
        multi-byte fields little-endian) --------------------------------------
@@ -47,6 +48,23 @@
     status(54)  out: [1] state (net_state_t), [2] flags (NET_FLAG_*),
                      [3..6] remote IPv4, [7..8] remote port,
                      [9..11] bytes waiting in the RX ring
+
+    WebSocket: url_open (60) a WS:// or WSS:// URL, then
+    ws_recv(66) in : [1..3] max length, [4..7] JIM dest offset
+                out: [1..3] bytes read, [8] message type (NET_WS_TEXT /
+                     NET_WS_BINARY, or NET_WS_NONE: nothing waiting),
+                     [9] flags (NET_WS_MORE: this message is not finished -
+                     ask again, even after 0 bytes), and with NET_EOF
+                     [10..11] the server's close code
+                Never returns bytes of two messages at once.
+    ws_send(67) in : [1..3] length, [4..7] JIM source offset, [8] type
+                One whole message.  NET_PENDING until all of it is queued:
+                re-issue it unchanged, leaving the source alone.
+    ws_headers(68) in : [1..3] length, [4..7] JIM source offset
+                Extra "Name: value" CR LF lines for this handle's next
+                WebSocket open.  Used once; close (53/63) drops them.
+    url_read, url_write, url_status and url_close work too: read runs the
+    messages together, write sends one text message, close says goodbye first.
 
   Every result is a single byte read back from the command register:
     0x00        OK
@@ -118,7 +136,11 @@ void net_time_cancel(void);
 #define NET_CMD_STATUS       54u
 #define NET_CMD_UDP_SENDTO   55u
 #define NET_CMD_UDP_RECVFROM 56u
-#define NET_CMD_IRQ          57u   /* [1] 0=disarm (default) / 1=arm nIRQ     */
+#define NET_CMD_IRQ          57u   /* [1] NET_IRQ_*                           */
+#define NET_IRQ_OFF          0u    /* neither of these (default)              */
+#define NET_IRQ_LEVEL        1u    /* nIRQ is held while ANY handle has unread data */
+#define NET_IRQ_EVENTS       2u    /* nIRQ for each event on THIS handle, until it
+                                      closes: see the event registers         */
 #define NET_CMD_COPY_PUBLIC  58u   /* internal: scratch -> public 64K JIM     */
 /* Layer 2 - the N: device: open a URL like a file (Stage 2). */
 #define NET_CMD_URL_OPEN     60u   /* in [2..] URL (0-term); scheme picks adapter */
@@ -127,6 +149,48 @@ void net_time_cancel(void);
 #define NET_CMD_URL_CLOSE    63u
 #define NET_CMD_URL_STATUS   64u   /* [1..4] DVSTAT {waiting_lo,hi,connected,error},
                                       [5] state, [6] flags, [7..8] HTTP code       */
+/* WebSocket messages, on a handle opened with a WS:// or WSS:// URL. */
+#define NET_CMD_WS_RECV      66u
+#define NET_CMD_WS_SEND      67u
+#define NET_CMD_WS_HEADERS   68u
+
+/* The event registers, in FRED at net_addr (&FC18 as shipped).  An interrupt
+   handler cannot use the services port, because the program it interrupted may
+   be part way through using it.  These it can.
+
+   An event means that the network changed something on a handle, so that a
+   command on it has something new to say: data, a finished or failed open, a
+   lookup, a connection to accept, a close, or room to send more after a send
+   that could not take everything.  It does not say which.
+
+   Bit N is handle N.  An event sets it in PENDING, for the program, and, after
+   NET_IRQ_EVENTS on that handle, in IRQ, for the interrupt handler.  nIRQ is
+   low while IRQ is not 0.  Writing a register clears the bits written as 1, so
+   writing back what was read cannot lose an event.  Clear PENDING before
+   reading the handle, not after, and read until nothing is waiting.
+   If nothing clears IRQ for a second, it clears itself and those handles stop
+   interrupting, as if by NET_IRQ_OFF: otherwise a missing handler would stop the
+   Beeb for good.
+
+   The next four say what happened, for the same handles and cleared the same
+   way.  A handle gets one of OPENED and FAILED, for each open; MESSAGE whenever
+   there is something to read; and CLOSED once, when an open connection ends for
+   any reason.  MESSAGE waits for a whole WebSocket message.  It comes back after
+   a read that leaves another waiting, without an interrupt, and goes when nothing
+   is left.  So a program can read one message each time MESSAGE is set, clearing
+   it first, and will see each message once.
+
+   With NET_IRQ_EVENTS, a URL open that answers NET_PENDING carries on by itself
+   until OPENED or FAILED: there is no need to re-issue it. */
+#define NET_EV_PENDING       0u
+#define NET_EV_IRQ           1u
+#define NET_EV_ID            2u    /* reads NET_EV_ID_VALUE: they are there   */
+#define NET_EV_ID_VALUE      0xA9u
+#define NET_EV_OPENED        3u
+#define NET_EV_MESSAGE       4u
+#define NET_EV_CLOSED        5u
+#define NET_EV_FAILED        6u
+#define NET_EV_REGISTERS     7u
 
 /* Socket type (open [1]). */
 #define NET_TYPE_TCP         0u
@@ -138,6 +202,14 @@ void net_time_cancel(void);
 #define NET_URL_HTTP         2u
 #define NET_URL_TNFS         3u
 #define NET_URL_TELNET       4u
+#define NET_URL_WS           5u
+
+/* ws_recv / ws_send message type ([8]) and ws_recv flags ([9]). */
+#define NET_WS_TEXT          1u
+#define NET_WS_BINARY        2u
+#define NET_WS_NONE          0xFFu
+#define NET_WS_MORE          0x01u
+#define NET_WS_HEADERS_MAX   1024u /* ws_headers: longest set of lines      */
 
 /* url_open open-mode byte ([1]) - FujiNet aux1 encoding (network_open) */
 #define NET_OPEN_READ        4u    /* read-only  (0 also treated as read)  */
@@ -164,6 +236,7 @@ void net_time_cancel(void);
 #define NET_ERR_TCP_IF       0x2Fu /* network interface rejected the operation  */
 #define NET_ERR_HTTP_STATUS  0x30u /* HTTP response was not successful          */
 #define NET_ERR_TLS          0x31u /* https: no CA bundle, or the server's certificate did not verify */
+#define NET_ERR_WS           0x32u /* the peer broke the WebSocket protocol     */
 /* NET_PENDING is bit-7-CLEAR on purpose.  Bit 7 set means "the command was
    latched in FIQ but the main-loop poll has not produced a result yet" - the
    Beeb spins on it (the FAT-service "BMI wait" idiom) and it clears within one

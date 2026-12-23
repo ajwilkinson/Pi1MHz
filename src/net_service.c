@@ -15,6 +15,7 @@
   one.
 */
 
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>         /* strncasecmp */
 #include <stdio.h>
@@ -27,17 +28,18 @@
 #include "net_service.h"
 #include "net_tnfs.h"
 #include "net_telnet.h"
+#include "net_ws.h"
 #include "config.h"
 #include "net_dns.h"            /* net_dns_lookup: the DHCP domain on bare names */
 #include "lib/textparse.h"     /* text_parse_ipv4_str, text_parse_port */
+#include "rpi/asm-helpers.h"       /* _disable_interrupts_cspr */
+#include "rpi/hwrng.h"             /* WebSocket keys and masks */
 #include "rpi/systimer.h"          /* RPI_GetSystemTime64 (ms clock for TNFS) */
 #include "lwip/opt.h"               /* LWIP_ALTCP_TLS, from lwipopts.h         */
 #if defined(LWIP_ALTCP_TLS) && LWIP_ALTCP_TLS
-#include <stdlib.h>
 #include "BeebSCSI/fatfs/ff.h"
 #include "lwip/altcp_tls.h"
 #include "mbedtls/ssl.h"
-#include "rpi/hwrng.h"
 #define NET_TLS 1
 #else
 #define NET_TLS 0
@@ -60,7 +62,7 @@
 /* The command numbers are the Beeb-side ABI; the range is the services port
    allocation.  Bind them, as aun_emulator and wifi_service do. */
 _Static_assert(NET_CMD_OPEN == SERVICE_CMD_NET_FIRST, "net commands must start the net range");
-_Static_assert(NET_CMD_URL_STATUS <= SERVICE_CMD_NET_LAST, "net commands must fit the net range");
+_Static_assert(NET_CMD_WS_HEADERS <= SERVICE_CMD_NET_LAST, "net commands must fit the net range");
 
 /* Longest hostname accepted from the host, and the bound on the NUL scan. */
 #define NET_MAX_HOSTNAME 256u
@@ -121,6 +123,25 @@ typedef struct {
    uint8_t           tnfs_wr;       /* url_open mode had the write bit      */
    tnfs_xfer_t       tnfs;          /* outstanding request: net_tnfs.h engine */
    telnet_ctx_t      telnet;        /* TELNET: IAC filter state (zeroed = reset) */
+   /* WebSocket.  The RX ring holds the server's data frames, each with its own
+      wire header (net_ws.h), so reading it back needs a little state too. */
+   ws_ctx_t          ws;            /* handshake + frame decoder            */
+   bool              ws_requested;  /* the upgrade request has been sent    */
+   bool              tx_short;      /* a send could not all be queued: the
+                                       Beeb has the rest to send            */
+   bool              tx_room;       /* ...and there is room for more now    */
+   uint8_t          *ws_ring;       /* its own RX ring: see net_ws_ack      */
+   uint32_t          ws_unacked;    /* bytes received, window not yet reopened */
+   uint64_t          ws_deadline;   /* us: give up waiting for its answer   */
+   bool              ws_rd_frame;   /* part way through a frame in the ring */
+   bool              ws_rd_fin;     /* that frame ends its message          */
+   bool              ws_rd_msg;     /* a message has been begun, not ended  */
+   uint8_t           ws_rd_type;    /* NET_WS_TEXT / NET_WS_BINARY          */
+   uint32_t          ws_rd_left;    /* payload of that frame still to read  */
+   uint32_t          ws_tx_len;     /* length of the message being sent     */
+   uint32_t          ws_tx_left;    /* ...and how much is not yet queued    */
+   uint8_t           ws_tx_mask[4];
+   bool              ws_close_sent; /* our Close frame is out: send no more */
 } net_handle_t;
 
 /* TNFS session phases (net_handle_t.tnfs_phase) */
@@ -147,9 +168,30 @@ NOINIT_SECTION static uint8_t net_rx_ring[NET_MAX_HANDLES][NET_RX_RING_SIZE];
 NOINIT_SECTION static uint8_t net_rx_big[NET_RX_RING_LARGE];
 static int net_rx_big_owner = -1;
 
+/* Request headers set by NET_CMD_WS_HEADERS for a handle's next open.  Outside
+   net_handle_t because they are set while it is still free, and opening
+   resets it. */
+static char     net_ws_headers[NET_BEEB_HANDLES][NET_WS_HEADERS_MAX];
+static uint16_t net_ws_headers_len[NET_BEEB_HANDLES];
+
 static uint8_t  net_source;         /* nIRQ source id (emulator instance)   */
 static bool     net_enabled;        /* net_enable=1 in Pi1MHz.cfg           */
 static bool     net_irq_armed;      /* nIRQ opt-in (NET_CMD_IRQ); see below  */
+
+/* Events: see NET_EV_* in net_service.h.  Written by the main loop and by the
+   Beeb's acknowledging writes, which run in FIQ. */
+static uint8_t           net_ev_base;      /* FRED offset; 0 = no registers  */
+static volatile uint8_t  net_ev_pending;   /* NET_EV_PENDING, bit per handle */
+static volatile uint8_t  net_ev_irq;       /* NET_EV_IRQ                     */
+static volatile uint8_t  net_ev_kind[NET_EV_REGISTERS];   /* NET_EV_OPENED on */
+static uint8_t           net_ev_armed;     /* handles that may interrupt     */
+static uint32_t          net_ev_irq_us;    /* when net_ev_irq became nonzero */
+static bool              net_irq_level;    /* the level-triggered mode's part
+                                              of the line: net_update_irq    */
+/* What the last poll saw of each handle, to tell what the network changed. */
+static struct { uint32_t rx; uint8_t state; uint8_t flags; bool open, ended; } net_ev_seen[NET_BEEB_HANDLES];
+/* URL opens the Pi is carrying on with itself: NET_IRQ_EVENTS. */
+static struct { bool going; uint8_t mode; char url[NET_MAX_HOSTNAME]; } net_ev_open[NET_BEEB_HANDLES];
 
 /* One-slot command mailbox latched in FIQ, drained by the poll. */
 static service_latch_t   net_latch;
@@ -182,6 +224,8 @@ static inline void jim_wr24(uint32_t off, uint32_t v)
 /* The buffer this handle is currently using, and its power-of-two mask. */
 static inline uint8_t *ring_buf(const net_handle_t *h)
 {
+   if (h->ws_ring != NULL)
+      return h->ws_ring;
    return (net_rx_big_owner == (int)(h - net_h)) ? net_rx_big
                                                  : net_rx_ring[h - net_h];
 }
@@ -341,6 +385,7 @@ static void net_handle_reset(net_handle_t *h)
    uint16_t dns_gen = (uint16_t)(h->dns_gen + 1u);   /* invalidate any resolve
                                                         still in flight */
    ring_release_large(h);
+   free(h->ws_ring);
    memset(h, 0, sizeof *h);        /* NET_ST_FREE, tpcb NULL, ring empty */
    h->rx_size = NET_RX_RING_SIZE;  /* back to the handle's own ring */
    h->dns_gen = dns_gen;           /* NOT zeroed: see net_dns_found */
@@ -394,6 +439,113 @@ static void net_udp_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
    pbuf_free(p);
 }
 
+/* ---- WebSocket: what the lwIP callbacks need ----------------------------- */
+
+static bool net_is_ws(const net_handle_t *h)
+{
+   return h->is_url && h->url_adapter == NET_URL_WS;
+}
+
+static bool net_random(uint8_t *dst, size_t len)
+{
+   while (len != 0u) {
+      uint32_t w;
+      size_t   n = (len < sizeof w) ? len : sizeof w;
+      if (hwrng_word(&w, 1000u) != 0)
+         return false;
+      memcpy(dst, &w, n);
+      dst += n;
+      len -= n;
+   }
+   return true;
+}
+
+/* Reopen the receive window, except for what is still in the ring.  Refusing a
+   segment, as the byte streams do, makes lwIP drop those that follow it, and
+   the sender backs off for longer each time.  A server may push messages for
+   hours, so a WebSocket has a ring that holds a full window and is flow
+   controlled by the window alone: it never refuses. */
+_Static_assert(TCP_WND + WS_HDR_MAX <= NET_RX_RING_LARGE, "a full window must fit the ring");
+
+static void net_ws_ack(net_handle_t *h)
+{
+   while (h->tpcb != NULL && h->ws_unacked > h->rx_count) {
+      uint32_t n = h->ws_unacked - h->rx_count;
+      if (n > 0xFFFFu)
+         n = 0xFFFFu;
+      h->ws_unacked -= n;
+      altcp_recved(h->tpcb, (u16_t)n);
+   }
+}
+
+/* Queue one control frame, whole or not at all. */
+static bool net_ws_control(const net_handle_t *h, uint8_t op,
+                           const uint8_t *payload, uint8_t len)
+{
+   uint8_t mask[4];
+   uint8_t frame[6u + WS_CTL_MAX];
+   size_t  n;
+   if (h->tpcb == NULL || h->state != NET_ST_CONNECTED || !net_random(mask, sizeof mask))
+      return false;
+   n = ws_build_control(frame, op, payload, len, mask);
+   if (altcp_sndbuf(h->tpcb) < n
+       || altcp_write(h->tpcb, frame, (u16_t)n, TCP_WRITE_FLAG_COPY) != ERR_OK)
+      return false;
+   altcp_output(h->tpcb);
+   wifi_lwip_rx_kick();
+   return true;
+}
+
+static bool net_ws_close_frame(const net_handle_t *h, uint16_t code)
+{
+   uint8_t body[2] = { (uint8_t)(code >> 8), (uint8_t)code };
+   return net_ws_control(h, WS_OP_CLOSE, body, (code == WS_CLOSE_NONE) ? 0u : 2u);
+}
+
+/* Send whatever the server is owed: the answer to its Close or its ping, or a
+   Close for breaking the protocol.  Not in the middle of a message we are
+   sending - a frame cannot be split - so this is tried again when that ends,
+   and, should the send buffer be full, whenever lwIP frees some or polls. */
+static void net_ws_answer(net_handle_t *h)
+{
+   if (!h->ws.open || h->ws_tx_left != 0u || h->ws_close_sent)
+      return;
+   if (h->ws.failed)
+      h->ws_close_sent = net_ws_close_frame(h, WS_CLOSE_PROTOCOL);
+   else if (h->ws.closed)
+      h->ws_close_sent = net_ws_close_frame(h, h->ws.close_code);
+   else if (h->ws.pong_due && net_ws_control(h, WS_OP_PONG, h->ws.pong, h->ws.pong_len))
+      h->ws.pong_due = false;
+}
+
+/* Decode a received segment into the ring, which has room for it.  Input after a Close or a protocol error is discarded. */
+static void net_ws_input(net_handle_t *h, const struct pbuf *p)
+{
+   uint8_t  chunk[256];
+   uint8_t  data[sizeof chunk + WS_HDR_MAX];
+   uint16_t off = 0u;
+
+   while (off < p->tot_len && !h->ws.failed && !h->ws.closed) {
+      uint16_t got = pbuf_copy_partial(p, chunk, sizeof chunk, off);
+      size_t   n;
+      if (got == 0u)
+         break;
+      n = ws_feed(&h->ws, chunk, got, data);
+      if (n != 0u)
+         ring_put_mem(h, data, (uint16_t)n);
+      off = (uint16_t)(off + got);
+   }
+   h->http_code = h->ws.http_code;
+   net_ws_answer(h);
+   if (h->ws.closed)
+      h->rx_eof = true;              /* nothing can follow it */
+   else if (h->ws.failed) {
+      h->last_err = (h->http_code != 0u && h->http_code != 101u) ? NET_ERR_HTTP_STATUS
+                                                                 : NET_ERR_WS;
+      h->state = NET_ST_ERROR;
+   }
+}
+
 static err_t net_tcp_recv(void *arg, struct altcp_pcb *pcb, struct pbuf *p,
                           err_t err)
 {
@@ -416,6 +568,15 @@ static err_t net_tcp_recv(void *arg, struct altcp_pcb *pcb, struct pbuf *p,
    /* Drop-free back-pressure: only accept the segment if the whole chain
       fits, else return ERR_MEM WITHOUT freeing and WITHOUT acking - lwIP
       parks the pbuf and re-presents it once the Beeb has drained the ring. */
+   if (net_is_ws(h)) {
+      if (p->tot_len + WS_HDR_MAX > ring_free(h))
+         return ERR_MEM;            /* only if the peer overran our window */
+      net_ws_input(h, p);
+      h->ws_unacked += p->tot_len;
+      net_ws_ack(h);
+      pbuf_free(p);
+      return ERR_OK;
+   }
    if (p->tot_len > ring_free(h)) {
       /* Parking is correct while the host has yet to drain, but a chain
          larger than the ring itself can never fit: lwIP re-presents the
@@ -466,13 +627,22 @@ static err_t net_tcp_recv(void *arg, struct altcp_pcb *pcb, struct pbuf *p,
 
 static err_t net_tcp_sent(void *arg, struct altcp_pcb *pcb, u16_t len)
 {
-   (void)arg; (void)pcb; (void)len;
+   net_handle_t *h = (net_handle_t *)arg;
+   (void)pcb; (void)len;
+   if (h == NULL)
+      return ERR_OK;
+   if (net_is_ws(h))
+      net_ws_answer(h);             /* there may be room for it now */
+   h->tx_room = h->tx_short;
    return ERR_OK;                   /* the Beeb re-issues send to make progress */
 }
 
 static err_t net_tcp_poll(void *arg, struct altcp_pcb *pcb)
 {
-   (void)arg; (void)pcb;
+   net_handle_t *h = (net_handle_t *)arg;
+   (void)pcb;
+   if (h != NULL && net_is_ws(h))
+      net_ws_answer(h);
    return ERR_OK;
 }
 
@@ -650,6 +820,8 @@ static bool net_url_parse(const char *url, net_url_t *out,
       else if (net_ci_eq(url, sl, "UDP"))  { out->adapter = NET_URL_UDP;  out->port = 0u;  }
       else if (net_ci_eq(url, sl, "TNFS")) { out->adapter = NET_URL_TNFS; out->port = (uint16_t)TNFS_PORT; }
       else if (net_ci_eq(url, sl, "TELNET")) { out->adapter = NET_URL_TELNET; out->port = (uint16_t)TELNET_PORT; }
+      else if (net_ci_eq(url, sl, "WS"))  { out->adapter = NET_URL_WS; out->port = (uint16_t)WS_PORT; }
+      else if (net_ci_eq(url, sl, "WSS")) { out->adapter = NET_URL_WS; out->port = (uint16_t)WSS_PORT; out->tls = true; }
       else return false;
    }
    h = sep + 3;
@@ -1010,6 +1182,8 @@ static uint8_t send_core(net_handle_t *h, const uint8_t *src, uint32_t len, uint
          wifi_lwip_rx_kick();       /* a send usually precedes a reply */
       }
    }
+   h->tx_short = queued < len;      /* a send event when there is room */
+   h->tx_room  = false;
    *sent = queued;
    return NET_OK;
 }
@@ -1020,7 +1194,7 @@ static uint8_t do_send(net_handle_t *h, uint32_t cp)
    uint32_t jimoff = jim_rd32(cp + 4u);
    uint32_t sent   = 0u;
    uint8_t  r;
-   if (h->state != NET_ST_CONNECTED)
+   if (h->state != NET_ST_CONNECTED || net_is_ws(h))   /* it would break the framing */
       return NET_ERR_NOTOPEN;
    r = send_core(h, service_buffer_ok(jimoff, len)
                     ? &Pi1MHz->JIM_ram[jimoff + DISC_RAM_BASE] : NULL, len, &sent);
@@ -1035,7 +1209,7 @@ static uint8_t do_recv(net_handle_t *h, uint32_t cp)
    uint32_t jimoff = jim_rd32(cp + 4u);
    uint32_t got;
 
-   if (h->state == NET_ST_FREE)
+   if (h->state == NET_ST_FREE || net_is_ws(h))        /* it would read frame headers */
       return NET_ERR_NOTOPEN;
    if (!service_buffer_ok(jimoff, max))
       return NET_ERR_PARAM;
@@ -1097,8 +1271,15 @@ static uint8_t do_recv_avail(const net_handle_t *h, uint32_t cp)
    return NET_OK;
 }
 
+static void net_event_forget(unsigned int idx);
+static void net_event_open(const net_handle_t *h, const char *url, uint8_t mode, uint8_t r);
+
 static uint8_t do_close(net_handle_t *h)
 {
+   if (h < &net_h[NET_BEEB_HANDLES]) {
+      net_ws_headers_len[h - net_h] = 0u;
+      net_event_forget((unsigned int)(h - net_h));
+   }
    if (h->state == NET_ST_FREE) {
       /* Nothing to tear down, but clear any latched N: state so CLOSE is
        * always a way back to a usable handle. */
@@ -1138,6 +1319,11 @@ static uint8_t do_close(net_handle_t *h)
          net_handle_reset(&net_h[aidx]);
       }
    }
+   /* WebSocket: say goodbye, unless we have, or are part way through a message. */
+   if (net_is_ws(h) && h->ws.open && !h->ws_close_sent && h->ws_tx_left == 0u)
+      (void)net_ws_close_frame(h, WS_CLOSE_NORMAL);
+   h->rx_count = 0u;
+   net_ws_ack(h);                   /* lwIP resets a connection closed with data unread */
    net_pcb_release(h, false);       /* graceful (falls back to abort) */
    net_handle_reset(h);
    return NET_OK;
@@ -1289,6 +1475,148 @@ static void net_http_parse_headers(net_handle_t *h, uint16_t header_length)
       }
       return;
    }
+}
+
+/* WebSocket: how long the server has to answer the upgrade request. */
+#define NET_WS_OPEN_TIMEOUT_US  15000000u
+
+static uint8_t net_ws_send_request(net_handle_t *h, const char *host, const char *path)
+{
+   char     req[NET_MAX_HOSTNAME + 400u];
+   uint8_t  random[16];
+   char     key[WS_KEY_LEN + 1u];
+   size_t   n;
+   unsigned int idx   = (unsigned int)(h - net_h);
+   uint16_t     extra = (idx < NET_BEEB_HANDLES) ? net_ws_headers_len[idx] : 0u;
+
+   if (!net_random(random, sizeof random))
+      return NET_PENDING;                    /* the generator is still warming up */
+   ws_start(&h->ws, random, key);
+   n = ws_build_request(req, sizeof req, host, h->remote_port, h->tls, path, key);
+   if (n == 0u)
+      return NET_ERR_PARAM;
+   if (h->tpcb == NULL)
+      return NET_ERR_CONN;
+   if (altcp_write(h->tpcb, req, (u16_t)n, TCP_WRITE_FLAG_COPY) != ERR_OK
+       || (extra != 0u && altcp_write(h->tpcb, net_ws_headers[idx], extra,
+                                      TCP_WRITE_FLAG_COPY) != ERR_OK)
+       || altcp_write(h->tpcb, "\r\n", 2u, TCP_WRITE_FLAG_COPY) != ERR_OK)
+      return NET_ERR_NOMEM;
+   if (idx < NET_BEEB_HANDLES)
+      net_ws_headers_len[idx] = 0u;          /* used once */
+   altcp_output(h->tpcb);
+   wifi_lwip_rx_kick();
+   h->ws_requested = true;
+   h->ws_deadline  = RPI_GetSystemTime64() + NET_WS_OPEN_TIMEOUT_US;
+   return NET_PENDING;
+}
+
+/* The TCP (or TLS) connection is up: take the opening handshake forward. */
+static uint8_t net_ws_open_step(net_handle_t *h, const char *host, const char *path)
+{
+   if (!h->ws_requested)
+      return net_ws_send_request(h, host, path);
+   if (h->ws.open)
+      return NET_OK;
+   if (h->rx_eof)
+      return NET_ERR_TCP_CLOSED;
+   return (RPI_GetSystemTime64() >= h->ws_deadline) ? NET_ERR_TCP_TIMEOUT : NET_PENDING;
+}
+
+/* Queue as much of a message as the send buffer takes, starting it if none is
+   under way; src/len are the part still to go.  *took is the payload taken.
+   NET_OK once the whole message is queued, NET_PENDING until then. */
+static uint8_t net_ws_send_core(net_handle_t *h, uint8_t type, const uint8_t *src,
+                                uint32_t len, uint32_t *took)
+{
+   *took = 0u;
+   h->tx_short = true;                       /* until it is all queued, below */
+   h->tx_room  = false;
+   if (h->state == NET_ST_ERROR)
+      return h->last_err ? h->last_err : NET_ERR_CONN;
+   if (h->state != NET_ST_CONNECTED || h->tpcb == NULL || h->url_phase != URL_READY)
+      return NET_ERR_NOTOPEN;
+   if (h->rx_eof)
+      return NET_ERR_TCP_CLOSED;             /* the server has said goodbye */
+   if (src == NULL || (type != NET_WS_TEXT && type != NET_WS_BINARY))
+      return NET_ERR_PARAM;
+
+   if (h->ws_tx_left == 0u) {
+      uint8_t hdr[WS_TX_HDR_MAX];
+      size_t  n;
+      err_t   e;
+      net_ws_answer(h);                      /* a waiting ping goes first */
+      if (altcp_sndbuf(h->tpcb) < sizeof hdr || !net_random(h->ws_tx_mask, sizeof h->ws_tx_mask))
+         return NET_PENDING;
+      n = ws_build_header(hdr, type, len, h->ws_tx_mask);
+      e = altcp_write(h->tpcb, hdr, (u16_t)n, TCP_WRITE_FLAG_COPY);
+      if (e != ERR_OK)
+         return (e == ERR_MEM) ? NET_PENDING : NET_ERR_CONN;
+      h->ws_tx_len  = len;
+      h->ws_tx_left = len;
+   }
+   while (h->ws_tx_left != 0u) {
+      uint8_t  chunk[512];
+      uint32_t n = (len < sizeof chunk) ? len : sizeof chunk;
+      u16_t    queued;
+      err_t    e;
+      ws_mask(chunk, src, n, h->ws_tx_mask, h->ws_tx_len - h->ws_tx_left);
+      e = lwip_altcp_write_some(h->tpcb, chunk, n, &queued);
+      if (e != ERR_OK && e != ERR_MEM)
+         return NET_ERR_CONN;
+      if (queued == 0u)
+         break;
+      src += queued;
+      len -= queued;
+      *took += queued;
+      h->ws_tx_left -= queued;
+   }
+   altcp_output(h->tpcb);
+   wifi_lwip_rx_kick();
+   if (h->ws_tx_left != 0u)
+      return NET_PENDING;
+   h->tx_short = false;
+   net_ws_answer(h);                         /* anything that had to wait */
+   return NET_OK;
+}
+
+/* Read the next part of the current message, or of the next one if there is
+   none.  Never crosses from one message into another. */
+static uint8_t net_ws_recv_core(net_handle_t *h, uint8_t *dst, uint32_t max,
+                                uint32_t *got, uint8_t *type, bool *more)
+{
+   *got = 0u;
+   if (!h->ws_rd_frame && h->rx_count != 0u) {
+      uint8_t hdr[WS_HDR_MAX];               /* net_ws only stores whole headers */
+      uint8_t n;
+      ring_get_mem(h, hdr, 2u);
+      n = (uint8_t)ws_header_size(hdr[1]);
+      ring_get_mem(h, hdr + 2, (uint16_t)(n - 2u));
+      if ((hdr[0] & 0x0Fu) != WS_OP_CONT)
+         h->ws_rd_type = hdr[0] & 0x0Fu;
+      h->ws_rd_fin   = (hdr[0] & 0x80u) != 0u;
+      h->ws_rd_left  = ws_header_payload(hdr);
+      h->ws_rd_frame = true;
+      h->ws_rd_msg   = true;
+   }
+   *type = h->ws_rd_msg ? h->ws_rd_type : (uint8_t)NET_WS_NONE;
+   if (h->ws_rd_frame) {
+      *got = ring_get_to(h, dst, (max < h->ws_rd_left) ? max : h->ws_rd_left);
+      net_ws_ack(h);
+      h->ws_rd_left -= *got;
+      if (h->ws_rd_left == 0u) {
+         h->ws_rd_frame = false;
+         h->ws_rd_msg   = !h->ws_rd_fin;
+         *more = h->ws_rd_msg;
+         return NET_OK;
+      }
+   }
+   *more = h->ws_rd_msg;
+   if (*got == 0u && h->rx_count == 0u) {    /* drained: has the stream ended? */
+      if (h->rx_eof)                return NET_EOF;
+      if (h->state == NET_ST_ERROR) return h->last_err ? h->last_err : NET_ERR_CONN;
+   }
+   return NET_OK;
 }
 
 /* ---- N: device commands -------------------------------------------------- */
@@ -1486,6 +1814,12 @@ static uint8_t url_open_core(net_handle_t *h, const char *url, uint8_t mode,
          if (!wifi_lwip_get_context()->address_ready)
             return NET_PENDING;                   /* no IP yet - keep polling */
          net_handle_reset(h);
+         if (u.adapter == NET_URL_WS) {
+            h->ws_ring = malloc(NET_RX_RING_LARGE);
+            if (h->ws_ring == NULL)
+               return NET_ERR_NOMEM;
+            h->rx_size = NET_RX_RING_LARGE;
+         }
          h->is_url = true; h->url_adapter = u.adapter;
          h->tls = u.tls;
          if (u.tls)
@@ -1584,6 +1918,10 @@ static uint8_t url_open_core(net_handle_t *h, const char *url, uint8_t mode,
             if (h->url_adapter == NET_URL_HTTP) {
                uint8_t r = net_http_send_request(h, host, path);
                if (r != NET_OK) { h->url_phase = URL_FAIL; h->last_err = r; return r; }
+            } else if (h->url_adapter == NET_URL_WS) {
+               uint8_t r = net_ws_open_step(h, host, path);
+               if (r == NET_PENDING) return NET_PENDING;
+               if (r != NET_OK) { h->url_phase = URL_FAIL; h->last_err = r; return r; }
             }
             h->url_phase = URL_READY;
             return NET_OK;
@@ -1598,7 +1936,10 @@ static uint8_t do_url_open(net_handle_t *h, uint32_t cp)
 {
    const char *url = service_string_ok(cp + 2u, NET_MAX_HOSTNAME)
                      ? (const char *)&Pi1MHz->JIM_ram[cp + 2u] : NULL;
-   return url_open_core(h, url, jim_rd8(cp + 1u), NULL);
+   uint8_t mode = jim_rd8(cp + 1u);
+   uint8_t r    = url_open_core(h, url, mode, NULL);
+   net_event_open(h, url, mode, r);
+   return r;
 }
 
 /* The count the Beeb's command block reports; NET_NO_COUNT leaves it as it
@@ -1674,6 +2015,18 @@ static uint8_t url_read_core(net_handle_t *h, uint8_t *dst, uint32_t max, uint32
       if (h->rx_count < 8u) { *out = 0u; return NET_OK; }
       *out = udp_record_get_to(h, NULL, dst, max);
       return NET_OK;
+   }
+
+   if (h->url_adapter == NET_URL_WS) {      /* messages run together, as a stream */
+      uint8_t  r, type;
+      bool     more;
+      uint32_t total = 0u;
+      do {
+         r = net_ws_recv_core(h, dst + total, max - total, &got, &type, &more);
+         total += got;
+      } while (r == NET_OK && total < max && h->rx_count != 0u);
+      *out = total;
+      return (total != 0u) ? NET_OK : r;
    }
 
    if (h->url_adapter == NET_URL_HTTP && !h->http_hdr_done) {
@@ -1801,6 +2154,15 @@ static uint8_t url_write_core(net_handle_t *h, const uint8_t *src, uint32_t len,
       return NET_OK;
    }
 
+   if (h->url_adapter == NET_URL_WS) {            /* one text message */
+      uint8_t r;
+      if (len == 0u && h->ws_tx_left == 0u) { *out = 0u; return NET_OK; }
+      if (h->ws_tx_left != 0u && len != h->ws_tx_left)
+         return NET_ERR_PARAM;                    /* must be the rest of the last one */
+      r = net_ws_send_core(h, NET_WS_TEXT, src, len, out);
+      return (r == NET_PENDING) ? NET_OK : r;     /* the caller re-issues for the rest */
+   }
+
    if (h->url_adapter == NET_URL_TELNET) {        /* escape 0xFF as IAC IAC, then send */
       uint8_t esc[512];
       size_t  consumed = 0u, elen;
@@ -1892,6 +2254,302 @@ static uint8_t do_url_status(net_handle_t *h, uint32_t cp)
    return NET_OK;
 }
 
+/* ---- WebSocket commands -------------------------------------------------- */
+
+static uint8_t do_ws_recv(net_handle_t *h, uint32_t cp)
+{
+   uint32_t max    = jim_rd24(cp + 1u);
+   uint32_t jimoff = jim_rd32(cp + 4u);
+   uint32_t got;
+   uint8_t  type, r;
+   bool     more;
+   if (!net_is_ws(h) || (h->url_phase != URL_READY && h->state != NET_ST_ERROR))
+      return NET_ERR_NOTOPEN;
+   if (!service_buffer_ok(jimoff, max))
+      return NET_ERR_PARAM;
+   r = net_ws_recv_core(h, &Pi1MHz->JIM_ram[jimoff + DISC_RAM_BASE], max,
+                        &got, &type, &more);
+   jim_wr24(cp + 1u, got);
+   Pi1MHz->JIM_ram[cp + 8u] = type;
+   Pi1MHz->JIM_ram[cp + 9u] = more ? NET_WS_MORE : 0u;
+   if (r == NET_EOF) {
+      uint16_t code = h->ws.closed ? h->ws.close_code : (uint16_t)WS_CLOSE_ABNORMAL;
+      Pi1MHz->JIM_ram[cp + 10u] = (uint8_t)code;
+      Pi1MHz->JIM_ram[cp + 11u] = (uint8_t)(code >> 8);
+   }
+   return r;
+}
+
+static uint8_t do_ws_send(net_handle_t *h, uint32_t cp)
+{
+   uint32_t len    = jim_rd24(cp + 1u);
+   uint32_t jimoff = jim_rd32(cp + 4u);
+   uint32_t done   = 0u;
+   uint32_t took;
+   if (!net_is_ws(h))
+      return NET_ERR_NOTOPEN;
+   if (!service_buffer_ok(jimoff, len))
+      return NET_ERR_PARAM;
+   if (h->ws_tx_left != 0u) {                /* a re-issue: carry on from there */
+      if (len != h->ws_tx_len)
+         return NET_ERR_PARAM;
+      done = len - h->ws_tx_left;
+   }
+   return net_ws_send_core(h, jim_rd8(cp + 8u),
+                           &Pi1MHz->JIM_ram[jimoff + DISC_RAM_BASE + done],
+                           len - done, &took);
+}
+
+static uint8_t do_ws_headers(const net_handle_t *h, uint32_t cp)
+{
+   uint32_t     len    = jim_rd24(cp + 1u);
+   uint32_t     jimoff = jim_rd32(cp + 4u);
+   unsigned int idx    = (unsigned int)(h - net_h);
+   const char  *src;
+   if (h->state != NET_ST_FREE)
+      return NET_ERR_INUSE;
+   if (len > NET_WS_HEADERS_MAX || !service_buffer_ok(jimoff, len))
+      return NET_ERR_PARAM;
+   src = (const char *)&Pi1MHz->JIM_ram[jimoff + DISC_RAM_BASE];
+   if (!ws_headers_ok(src, len))
+      return NET_ERR_PARAM;
+   memcpy(net_ws_headers[idx], src, len);
+   net_ws_headers_len[idx] = (uint16_t)len;
+   return NET_OK;
+}
+
+/* ---- events (NET_EV_* registers) ----------------------------------------- */
+
+/* Show the event registers to the Beeb and set the nIRQ line to match.  With
+   interrupts masked, or in FIQ. */
+static void net_ev_publish(void)
+{
+   if (net_ev_base != 0u) {
+      Pi1MHz_MemoryWrite((uint32_t)net_ev_base + NET_EV_PENDING, net_ev_pending);
+      Pi1MHz_MemoryWrite((uint32_t)net_ev_base + NET_EV_IRQ, net_ev_irq);
+      for (unsigned int k = NET_EV_OPENED; k < NET_EV_REGISTERS; k++)
+         Pi1MHz_MemoryWrite((uint32_t)net_ev_base + k, net_ev_kind[k]);
+   }
+   services_irq_set(net_source, net_irq_level || net_ev_irq != 0u);
+}
+
+/* FIQ: the Beeb wrote an event register.  Each 1 bit clears that bit. */
+static void net_ev_write(unsigned int gpio)
+{
+   uint8_t      keep = (uint8_t)~GET_DATA(gpio);
+   unsigned int reg  = (unsigned int)(GET_ADDR(gpio) - net_ev_base);
+   if (reg == NET_EV_PENDING)
+      net_ev_pending &= keep;
+   else if (reg == NET_EV_IRQ)
+      net_ev_irq &= keep;
+   else if (reg >= NET_EV_OPENED && reg < NET_EV_REGISTERS)
+      net_ev_kind[reg] &= keep;
+   net_ev_publish();
+}
+
+/* Set or clear a handle's bit in one of the registers that say what happened. */
+static void net_event_kind(unsigned int idx, unsigned int kind, bool set)
+{
+   uint8_t      bit  = (uint8_t)(1u << idx);
+   unsigned int cpsr = _disable_interrupts_cspr();
+   if (set)
+      net_ev_kind[kind] |= bit;
+   else
+      net_ev_kind[kind] &= (uint8_t)~bit;
+   net_ev_publish();
+   _set_interrupts(cpsr);
+}
+
+static void net_event(unsigned int idx)
+{
+   uint8_t      bit  = (uint8_t)(1u << idx);
+   unsigned int cpsr = _disable_interrupts_cspr();
+   net_ev_pending |= bit;
+   if ((net_ev_armed & bit) != 0u && net_ev_base != 0u) {
+      if (net_ev_irq == 0u)
+         net_ev_irq_us = RPI_GetSystemTime();
+      net_ev_irq |= bit;
+   }
+   net_ev_publish();
+   _set_interrupts(cpsr);
+}
+
+/* The handle is closing: whoever opens it next did not ask for interrupts. */
+static void net_event_forget(unsigned int idx)
+{
+   uint8_t      keep = (uint8_t)~(1u << idx);
+   unsigned int cpsr = _disable_interrupts_cspr();
+   net_ev_armed   &= keep;
+   net_ev_pending &= keep;
+   net_ev_irq     &= keep;
+   for (unsigned int k = NET_EV_OPENED; k < NET_EV_REGISTERS; k++)
+      net_ev_kind[k] &= keep;
+   net_ev_publish();
+   _set_interrupts(cpsr);
+   net_ev_seen[idx].open  = false;
+   net_ev_seen[idx].ended = false;
+   net_ev_open[idx].going = false;
+}
+
+/* An open that is not finished carries on without the Beeb if it asked for
+   events.  One that failed says so here, as the handle may not show it. */
+static void net_event_open(const net_handle_t *h, const char *url, uint8_t mode, uint8_t r)
+{
+   unsigned int idx = (unsigned int)(h - net_h);
+   net_ev_open[idx].going = (r == NET_PENDING && (net_ev_armed & (1u << idx)) != 0u);
+   if (net_ev_open[idx].going && url != net_ev_open[idx].url) {
+      net_ev_open[idx].mode = mode;
+      snprintf(net_ev_open[idx].url, sizeof net_ev_open[idx].url, "%s", url);
+   }
+   if (r != NET_PENDING && r != NET_OK)
+      net_event_kind(idx, NET_EV_FAILED, true);
+}
+
+static void net_event_open_poll(void)
+{
+   for (unsigned int i = 0; i < NET_BEEB_HANDLES; i++)
+      if (net_ev_open[i].going) {
+         const char *url  = net_ev_open[i].url;
+         uint8_t     mode = net_ev_open[i].mode;
+         uint8_t     r    = url_open_core(&net_h[i], url, mode, NULL);
+         net_event_open(&net_h[i], url, mode, r);
+         if (r != NET_PENDING && r != NET_OK)
+            net_event(i);                    /* net_event_scan sees one that worked */
+      }
+}
+
+/* Is there something whole to read?  For a WebSocket, a message all in the
+   ring, or as much of one as is going to fit or to come. */
+static bool net_readable(const net_handle_t *h)
+{
+   uint32_t at = 0u;
+   bool     in = h->ws_rd_frame;
+   bool     fin = h->ws_rd_fin;
+   uint32_t len = h->ws_rd_left;
+   if (h->rx_count == 0u)
+      return false;
+   if (!net_is_ws(h) || h->rx_eof || h->state == NET_ST_ERROR
+       || h->rx_count >= NET_RX_RING_LARGE / 2u)
+      return true;
+   for (;;) {
+      if (!in) {
+         uint8_t hdr[WS_HDR_MAX];            /* net_ws only stores whole headers */
+         if (at >= h->rx_count)
+            return false;
+         for (unsigned int i = 0; i < sizeof hdr; i++)
+            hdr[i] = ring_buf(h)[(h->rx_tail + at + i) & ring_mask(h)];
+         at += (uint32_t)ws_header_size(hdr[1]);
+         fin = (hdr[0] & 0x80u) != 0u;
+         len = ws_header_payload(hdr);
+      }
+      if (len > h->rx_count - at)
+         return false;
+      if (fin)
+         return true;
+      at += len;
+      in  = false;
+   }
+}
+
+/* Say what happened to a handle since the last look: true if anything did. */
+static bool net_event_what(unsigned int i, const net_handle_t *h)
+{
+   bool open  = net_ev_seen[i].open;
+   bool ended = h->rx_eof || h->state == NET_ST_ERROR;
+   bool any   = false;
+   if (h->state == NET_ST_FREE)
+      return false;                          /* net_event_forget did the rest */
+   if (!open) {
+      if (h->is_url ? (h->url_phase == URL_READY) : (h->state == NET_ST_CONNECTED)) {
+         net_ev_seen[i].open = true;
+         net_event_kind(i, NET_EV_OPENED, true);
+         any = true;
+      } else {
+         /* a URL's failure comes from its open: net_event_open */
+         if (!h->is_url && ended && net_ev_seen[i].state != h->state) {
+            net_event_kind(i, NET_EV_FAILED, true);
+            any = true;
+         }
+         return any;
+      }
+   }
+   ended = ended && !net_ev_seen[i].ended;
+   if (!open || ended || h->rx_count != net_ev_seen[i].rx) {
+      bool readable = net_readable(h);
+      net_event_kind(i, NET_EV_MESSAGE, readable);
+      any |= readable;
+   }
+   if (ended) {
+      net_ev_seen[i].ended = true;
+      net_event_kind(i, NET_EV_CLOSED, true);
+      any = true;
+   }
+   return any;
+}
+
+/* Everything the network can change that a command would show.  Commands
+   change these too, so net_service_poll looks before each command to raise
+   events, and after it only to remember. */
+static void net_event_scan(bool raise)
+{
+   for (unsigned int i = 0; i < NET_BEEB_HANDLES; i++) {
+      const net_handle_t *h = &net_h[i];
+      uint8_t flags = (uint8_t)((h->dns_done ? 1u : 0u) | (h->rx_eof ? 2u : 0u)
+                                | (h->accept_ready ? 4u : 0u) | (h->ws.open ? 8u : 0u)
+                                | (h->tx_room ? 16u : 0u));
+      bool    what  = net_event_what(i, h);  /* before the interrupt that sends the
+                                                Beeb to look */
+      if (raise && h->state != NET_ST_FREE
+          && (what || h->rx_count != net_ev_seen[i].rx || h->state != net_ev_seen[i].state
+              || flags != net_ev_seen[i].flags))
+         net_event(i);
+      net_ev_seen[i].rx    = h->rx_count;
+      net_ev_seen[i].state = h->state;
+      net_ev_seen[i].flags = flags;
+   }
+}
+
+/* A Beeb with no handler installed would run nothing but its interrupt
+   dispatcher for as long as the line is held, so let go of one that has not
+   been answered, and stop those handles interrupting, or a message a second would
+   keep it stopped for good.  NET_EV_PENDING keeps the event. */
+#define NET_EV_IRQ_TIMEOUT_US  1000000u
+
+static void net_event_timeout(void)
+{
+   unsigned int cpsr;
+   if (net_ev_irq == 0u || RPI_GetSystemTime() - net_ev_irq_us < NET_EV_IRQ_TIMEOUT_US)
+      return;
+   cpsr = _disable_interrupts_cspr();
+   net_ev_armed &= (uint8_t)~net_ev_irq;
+   net_ev_irq = 0u;
+   net_ev_publish();
+   _set_interrupts(cpsr);
+}
+
+static uint8_t do_irq(const net_handle_t *h, uint32_t cp)
+{
+   unsigned int idx  = (unsigned int)(h - net_h);
+   uint8_t      mode = jim_rd8(cp + 1u);
+   if (mode != NET_IRQ_EVENTS) {
+      net_irq_armed = (mode != 0u);
+      if (mode == 0u) {
+         unsigned int cpsr = _disable_interrupts_cspr();
+         net_ev_armed &= (uint8_t)~(1u << idx);
+         net_ev_irq   &= (uint8_t)~(1u << idx);
+         net_ev_publish();
+         _set_interrupts(cpsr);
+      }
+      return NET_OK;
+   }
+   if (net_ev_base == 0u)
+      return NET_ERR_UNSUPPORTED;
+   net_ev_armed |= (uint8_t)(1u << idx);
+   if (h->state != NET_ST_FREE)      /* it may have something already */
+      net_event(idx);
+   return NET_OK;
+}
+
 /* Dispatch one latched command; returns the result byte for the Beeb. */
 static uint8_t net_dispatch(uint32_t cp, uint8_t data)
 {
@@ -1919,18 +2577,21 @@ static uint8_t net_dispatch(uint32_t cp, uint8_t data)
       case NET_CMD_UDP_SENDTO:   return do_udp_sendto(h, cp);
       case NET_CMD_UDP_RECVFROM: return do_udp_recvfrom(h, cp);
       case NET_CMD_COPY_PUBLIC:  return do_copy_public(cp);
-      case NET_CMD_IRQ:          net_irq_armed = (jim_rd8(cp + 1u) != 0u);
-                                 return NET_OK;
+      case NET_CMD_IRQ:          return do_irq(h, cp);
       case NET_CMD_URL_OPEN:     return do_url_open(h, cp);
       case NET_CMD_URL_READ:     return do_url_read(h, cp);
       case NET_CMD_URL_WRITE:    return do_url_write(h, cp);
       case NET_CMD_URL_CLOSE:    return do_close(h);
       case NET_CMD_URL_STATUS:   return do_url_status(h, cp);
+      case NET_CMD_WS_RECV:      return do_ws_recv(h, cp);
+      case NET_CMD_WS_SEND:      return do_ws_send(h, cp);
+      case NET_CMD_WS_HEADERS:   return do_ws_headers(h, cp);
       default:                   return NET_ERR_UNSUPPORTED;
    }
 }
 
-/* Drive the shared nIRQ line: assert whenever any handle has buffered RX the
+/* Drive the shared nIRQ line.  Events hold it while net_ev_irq is not 0.  The
+   rest is NET_IRQ_LEVEL: assert whenever any handle has buffered RX the
    Beeb has not drained (level-triggered; the Beeb reads status/recv to learn
    which handle and clears it by draining).  Terminal states (EOF/error with
    no data) are discovered by polling and do not raise nIRQ in this stage.
@@ -1939,17 +2600,18 @@ static uint8_t net_dispatch(uint32_t cp, uint8_t data)
    installs no IRQ handler, so a level-triggered nIRQ that stays asserted while
    RX sits unread would lock the Beeb in an IRQ storm - disarmed by default,
    the line is held clear no matter how much RX is buffered. */
-static uint8_t net_irq_state;
 static void net_update_irq(void)
 {
-   uint8_t any = 0u;
+   bool any = false;
    if (net_irq_armed)                   /* the Beeb's handles only: it cannot
                                            read (so cannot clear) the rest */
       for (unsigned int i = 0; i < NET_BEEB_HANDLES; i++)
-         if (net_h[i].rx_count != 0u) { any = 1u; break; }
-   if (any != net_irq_state) {
-      services_irq_set(net_source, any != 0u);
-      net_irq_state = any;
+         if (net_h[i].rx_count != 0u) { any = true; break; }
+   if (any != net_irq_level) {
+      unsigned int cpsr = _disable_interrupts_cspr();
+      net_irq_level = any;
+      net_ev_publish();
+      _set_interrupts(cpsr);
    }
 }
 
@@ -2329,9 +2991,13 @@ static void net_service_poll(void)
          net_pcb_release(&net_h[i], true);
          net_handle_reset(&net_h[i]);
       }
+      memset(net_ws_headers_len, 0, sizeof net_ws_headers_len);
       net_ping_cancel();             /* and any utility still in flight      */
       net_time_cancel();
       net_irq_armed = false;         /* a reset removes any Beeb IRQ handler */
+      for (unsigned int i = 0; i < NET_BEEB_HANDLES; i++)
+         net_event_forget(i);
+      net_event_scan(false);
       net_reset_pending = false;
       net_debug_mark(4u);
       /* Deliberately do NOT clear net_latch here.  A command the FIQ latches
@@ -2342,16 +3008,21 @@ static void net_service_poll(void)
          returns a clean bit-7-clear result and BUSY always clears. */
    }
 
+   net_event_open_poll();
+   net_event_scan(true);
    if (service_latch_pending(&net_latch)) {
       uint32_t cp, addr;
       uint8_t  data;
       service_latch_take(&net_latch, &cp, &addr, &data);
       net_debug_mark(5u);
-      Pi1MHz_MemoryWrite(addr, net_dispatch(cp, data));
+      data = net_dispatch(cp, data);
+      net_event_scan(false);
+      Pi1MHz_MemoryWrite(addr, data);
       net_debug_mark(6u);
    }
 
    net_update_irq();
+   net_event_timeout();
 }
 
 /* ---- URL sessions for Pi-side clients (net_service.h) -------------------- */
@@ -2442,18 +3113,16 @@ uint16_t net_capi_http_code(int hi)
 
 void net_service_init(uint8_t instance, uint8_t address)
 {
-   (void)address;                   /* the services framework owns the base */
    net_source = instance;
+   net_ev_base = 0u;
 
    {
       net_enabled = config_get_bool("net_enable");
    }
-#if NET_TLS
-   /* Warm the RNG now so https://'s first handshake finds it ready (see
-      rpi/hwrng.c); a few register writes, no waiting. */
+   /* Warm the RNG now so the first https:// or WebSocket handshake finds it
+      ready (see rpi/hwrng.c); a few register writes, no waiting. */
    if (net_enabled)
       hwrng_start();
-#endif
 
    /* Defer all pcb teardown to the first poll (see net_service_poll).  Do NOT
       clear net_latch here either: a command latched around a BBC-reset
@@ -2488,4 +3157,13 @@ void net_service_init(uint8_t instance, uint8_t address)
    Pi1MHz_Register_Poll(net_service_poll, "net");
 
    services_irq_set(net_source, false);   /* start with our nIRQ line clear */
+
+   if (net_enabled && address != 0u) {
+      net_ev_base = address;
+      Pi1MHz_Register_Memory(WRITE_FRED, address + NET_EV_PENDING, net_ev_write);
+      Pi1MHz_Register_Memory(WRITE_FRED, address + NET_EV_IRQ, net_ev_write);
+      for (unsigned int k = NET_EV_OPENED; k < NET_EV_REGISTERS; k++)
+         Pi1MHz_Register_Memory(WRITE_FRED, address + k, net_ev_write);
+      Pi1MHz_MemoryWrite((uint32_t)address + NET_EV_ID, NET_EV_ID_VALUE);
+   }
 }

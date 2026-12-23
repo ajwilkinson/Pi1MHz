@@ -59,3 +59,5 @@ beeb/1mhz-wifi/src/1mhz-wicfs.rom
 beeb/1mhz-wifi/src/wicfs*.asm
 beeb/1mhz-wifi/src/uef.asm
 beeb/1mhz-wifi/src/host_launch.asm
+# built by beeb/netevent-rom/build.sh
+beeb/netevent-rom/netevent.rom

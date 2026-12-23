@@ -448,6 +448,8 @@ set(services_emulator_files
    net_tnfs.h
    net_telnet.c
    net_telnet.h
+   net_ws.c
+   net_ws.h
    AUN/aun.c
    AUN/aun.h
    AUN/aun_config.c

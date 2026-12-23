@@ -2,7 +2,7 @@
 
 `NETDEMO.BAS` is a BBC BASIC library + demo that drives the Pi1MHz IP/net
 service (the `&FCA6` services port, commands 45–79) — the raw-socket layer
-(45–57) plus the `N:` device URL verbs (60–65) described in
+(45–57) plus the `N:` device URL verbs (60–64, WebSocket 66–68) described in
 [../../docs/dev/network-service-stages.md](../../docs/dev/network-service-stages.md).
 
 It is the reference Beeb-side client and the vehicle for hardware-testing the
@@ -23,6 +23,9 @@ library came first so the ABI could be shaken out from the Beeb side.
 | `NETTNFS`  | N: device   | `TNFS://` directory list + file read |
 | `NETTNFSW` | N: device   | `TNFS://` file write |
 | `NETTEL`   | N: device   | `TELNET://` session (firmware IAC filter) |
+| `NETWS`    | WebSocket   | `WS://` / `WSS://` terminal, whole messages (commands 66–68) |
+| `NETEVT`   | events      | WebSocket messages by interrupt while BASIC does something else |
+| `ONNET`    | events      | the same with procedures that run by themselves: BASIC II and the [NetEvent ROM](../netevent-rom/README.md) |
 | `NETAUN`   | AUN/Econet  | immediate ops: machine peek, `*NOTIFY`, peek, poke |
 
 The N: device (`FNurl_open("SCHEME://host/path")` then `FNurl_read`/`FNurl_write`)
