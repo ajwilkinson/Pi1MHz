@@ -59,7 +59,7 @@ Layer 1 - raw sockets (handle = command-register low nibble, like a FAT file):
 | 54 | status | `[1]` state, `[2]` flags, `[3..6]` remote IP, `[7..8]` port, `[9..11]` rx_avail |
 | 55 | udp_sendto | `[1..4]` IP, `[5..6]` port, `[7..9]` len, `[10..13]` JIM src |
 | 56 | udp_recvfrom | → `[1..4]` peer IP, `[5..6]` port, `[7..9]` len, payload to `[10..13]` JIM dst |
-| 57 | irq | `[1]` 0=disarm (default) / 1=arm nIRQ — only arm if a handler is installed |
+| 57 | irq | `[1]` 0=off (default) / 1=hold nIRQ while any handle has unread data / 2=nIRQ for events on this handle, see [Events](#events) - only with a handler installed |
 | 58 | copy_public | internal: `[1]` count (1-240), `[2..3]` dest - copies from the scratch page `&FFF100` into the public 64K JIM |
 
 Layer 2 - the N: device (open a URL like a file):
@@ -108,6 +108,43 @@ its bytes waiting. The close code is 1005 if the server gave none and 1006 if th
 connection just ended. No extensions (so no compression), no subprotocol check,
 and text is not checked to be UTF-8. No redirects: a 3xx is `&30`.
 
+## Events
+
+The Beeb can learn that a handle has news without running a command, by looking
+at registers in FRED at `net_addr` (`&FC18` as shipped):
+
+| Address | Register | |
+|---|---|---|
+| `&FC18` | pending | bit N: something happened on handle N. For the program |
+| `&FC19` | interrupt | the same, for handles that asked with command 57 mode 2; nIRQ is low while it is not 0. For the interrupt handler |
+| `&FC1A` | ID | reads `&A9` when the registers are there |
+
+Writing a register clears the bits written as 1, so `LDA &FC19 : STA &FC19`
+answers an interrupt and loses nothing that arrives in between. An event is
+anything the network did that a command would now show: data, a finished or
+failed open, a lookup, a connection to accept, a close, or room for the rest of
+a send. It does not say which. Pings and the Beeb's own commands raise none.
+A WebSocket open, or any other, goes forward only when it is re-issued: do that on
+each event, and now and then without one, since a timeout raises none.
+
+The handler must not run a command. The services port is one address pointer and
+one result register, and the program it interrupted may be half way through using
+them. It answers the interrupt and sets a flag. The program then clears its flag,
+clears `&FC18`, and reads the handle until nothing is waiting, in that order.
+
+Three ways to use them:
+
+- **No interrupts**: look at `&FC18`, one byte, as often as you like. Often enough.
+- **NetEvent ROM** (`beeb/netevent-rom`): `*NETEVENT <handle>` turns events into the
+  MOS's user event, `EVNTV` with A=9 and Y=the handles. It answers service call 5, so
+  takes no vector and no RAM.
+- **Your own handler** on `IRQ2V`. `beeb/net/NETEVT.BAS` has one, and one for the ROM's
+  event.
+
+Closing the handle or BREAK stops its interrupts. If one is not answered for a
+second, the Pi lets go of nIRQ and stops that handle interrupting, so a missing
+handler costs a second and not the machine.
+
 ## Design notes
 
 - **RX**: an 8 KB per-handle NOINIT ring. TCP is a byte stream; UDP holds
@@ -120,7 +157,7 @@ and text is not checked to be UTF-8. No redirects: a 3xx is `&30`.
   retransmission backoff then grows with every stall (seen on the host with real
   lwIP: a 64 KB message timed out after 10 s, and takes 0.02 s this way).
 - **nIRQ**: **opt-in** (`irq`, command 57) and **disarmed by default**. When
-  armed it is level-triggered via `services_irq_set` - asserted while any handle
+  armed with mode 1 it is level-triggered via `services_irq_set` - asserted while any handle
   has unread RX, cleared when drained. A purely polling client (NETDEMO/NETHTTP)
   installs no IRQ handler, so it must leave nIRQ disarmed: a level-triggered
   line that stayed asserted with RX unread would lock the Beeb in an IRQ storm.
@@ -157,4 +194,8 @@ and text is not checked to be UTF-8. No redirects: a 3xx is `&30`.
   bytes both ways, fragments, pings, closes from both ends, a refusal and an
   untrusted certificate. `beeb/net/NETWS.BAS` ran against the same thing from an
   emulated Model B and Master.
+- **Events: host-tested and run in an emulator, not yet on a Pi.** `src/tests/net`;
+  and jsbeeb as a Model B and a Master, with this service answering its bus and
+  real WebSocket traffic: 60 messages at random times, all received in order,
+  with the ROM and without it. The registers' timing on a real bus is untested.
 - Not started: a native sideways-ROM `*`-command API.

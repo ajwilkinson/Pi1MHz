@@ -43,6 +43,9 @@ int              g_rng_fail;      /* the mock RNG (see stubs/rpi/hwrng.h) */
 uint32_t         g_rng_next;
 
 void Pi1MHz_MemoryWrite(uint32_t addr, uint8_t data) { g_reg[addr & 0xffu] = data; }
+static callback_func_ptr g_fred[256];
+void Pi1MHz_Register_Memory(unsigned int access, unsigned int addr, callback_func_ptr f)
+{ (void)access; g_fred[addr & 0xffu] = f; }
 void Pi1MHz_Register_Poll(func_ptr f, const char *name) { (void)name; g_poll = f; }
 void Pi1MHz_nIRQ_ASSERT(uint8_t src) { (void)src; g_nirq_asserted = 1; }
 void Pi1MHz_nIRQ_CLEAR (uint8_t src) { (void)src; g_nirq_asserted = 0; }
@@ -353,6 +356,13 @@ static uint8_t issue(uint8_t cmd, unsigned h)
    return g_reg[RES];
 }
 
+/* The event registers, as the Beeb sees them. */
+#define EV 0x18u
+static uint8_t ev(unsigned reg) { return g_reg[EV + reg]; }
+static void ev_write(unsigned reg, uint8_t v) { g_fred[EV + reg](((EV + reg) << 8) | v); }
+static uint8_t irq_mode(unsigned h, uint8_t mode)
+{ jwr8(CP(h) + 1u, mode); return issue(NET_CMD_IRQ, h); }
+
 static void world_reset(void)
 {
    /* Do NOT free pcbs here: the net_h handle table (static in net_service.c)
@@ -365,7 +375,7 @@ static void world_reset(void)
    g_tx_len = 0; g_kicks = 0; g_force_new_null = 0;
    g_default_sndbuf = 4096u; g_connect_ret = ERR_OK; g_dns_sync = 0;
    g_net_enable = "1"; g_ctx.address_ready = true;
-   net_service_init(3u, 0u);
+   net_service_init(3u, EV);
    g_poll();                 /* clear the initial reset_pending */
 }
 
@@ -2083,6 +2093,91 @@ int main(void)
       strcpy((char *)&Pi1MHz->JIM_ram[CP(0) + 2u], "WSS://1.2.3.4/");
       CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_ERR_UNSUPPORTED && g_tx_len == 0u,
             "WSS: in a build without TLS fails, never falls back to plain");
+   }
+
+   printf("== events ==\n");
+   {
+      const uint32_t BUF = 0x20000u;
+      world_reset();
+      CHECK(ev(NET_EV_ID) == NET_EV_ID_VALUE && ev(NET_EV_PENDING) == 0u && ev(NET_EV_IRQ) == 0u,
+            "registers there, and clear");
+      CHECK(irq_mode(0, NET_IRQ_EVENTS) == NET_OK && ev(NET_EV_PENDING) == 0u, "interrupts on, before the open");
+      ws_begin_here(9u);
+      CHECK(ev(NET_EV_PENDING) == 1u && ev(NET_EV_IRQ) == 1u && g_nirq_asserted, "connected: an event and nIRQ");
+      ev_write(NET_EV_IRQ, 1u);
+      CHECK(ev(NET_EV_IRQ) == 0u && !g_nirq_asserted && ev(NET_EV_PENDING) == 1u,
+            "the handler's write drops nIRQ and leaves the program's bit");
+      ev_write(NET_EV_PENDING, 0xFEu);
+      CHECK(ev(NET_EV_PENDING) == 1u, "writing 0 leaves a bit");
+      ev_write(NET_EV_PENDING, 1u);
+      CHECK(ev(NET_EV_PENDING) == 0u, "writing 1 clears it");
+      ws_accept(9u, "", 0u); g_poll();
+      CHECK(ev(NET_EV_IRQ) == 1u, "the server's 101: an event");
+      ev_write(NET_EV_IRQ, 1u); ev_write(NET_EV_PENDING, 1u);
+      ws_url("WS://1.2.3.4/");
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_OK && ev(NET_EV_PENDING) == 0u, "the open itself is not one");
+      ws_rx("\x89\x01p", 3u); g_poll();
+      CHECK(ev(NET_EV_PENDING) == 0u, "nor is a ping");
+      ws_rx("\x81\x02hi", 4u); g_poll();
+      CHECK(ev(NET_EV_PENDING) == 1u && g_nirq_asserted, "a message is");
+      ev_write(NET_EV_IRQ, 1u); ev_write(NET_EV_PENDING, 1u); g_poll(); g_poll();
+      CHECK(!g_nirq_asserted && ev(NET_EV_PENDING) == 0u, "once, though it is still unread");
+      ws_rx("\x81\x02ho", 4u); g_poll();
+      CHECK(g_nirq_asserted, "the next is another");
+      ev_write(NET_EV_IRQ, 1u); ev_write(NET_EV_PENDING, 1u);
+      (void)ws_recv_cmd(0, BUF, 9u); (void)ws_recv_cmd(0, BUF, 9u);
+      CHECK(ev(NET_EV_PENDING) == 0u, "reading them is not");
+
+      /* room to send */
+      g_writes_left = 2;
+      CHECK(ws_send_cmd(0, BUF, 3000u, NET_WS_BINARY) == NET_PENDING && ev(NET_EV_PENDING) == 0u, "send buffer full");
+      g_writes_left = -1;
+      g_last_pcb->sent(g_last_pcb->arg, g_last_pcb, 100u); g_poll();
+      CHECK(ev(NET_EV_PENDING) == 1u, "room for more: an event");
+      ev_write(NET_EV_PENDING, 1u); ev_write(NET_EV_IRQ, 1u);
+      CHECK(ws_send_cmd(0, BUF, 3000u, NET_WS_BINARY) == NET_OK, "the rest goes");
+      g_last_pcb->sent(g_last_pcb->arg, g_last_pcb, 100u); g_poll();
+      CHECK(ev(NET_EV_PENDING) == 0u, "with nothing left to send, no event");
+
+      /* nobody answers the interrupt */
+      ws_rx("\x81\x01x", 3u); g_poll();
+      g_now_us += 900000u; g_poll();
+      CHECK(g_nirq_asserted, "unanswered for 0.9 s: nIRQ still held");
+      g_now_us += 200000u; g_poll();
+      CHECK(!g_nirq_asserted && ev(NET_EV_IRQ) == 0u && ev(NET_EV_PENDING) == 1u, "1.1 s: let go, the event kept");
+      ev_write(NET_EV_PENDING, 1u); ws_rx("\x81\x01y", 3u); g_poll();
+      CHECK(!g_nirq_asserted && ev(NET_EV_PENDING) == 1u, "and that handle interrupts no more");
+      (void)irq_mode(0, NET_IRQ_EVENTS); ev_write(NET_EV_IRQ, 1u);
+      ws_rx("\x88\x00", 2u); g_poll();
+      CHECK(g_nirq_asserted, "until asked again: the server's close, an event");
+      (void)issue(NET_CMD_URL_CLOSE, 0);
+      CHECK(!g_nirq_asserted && ev(NET_EV_PENDING) == 0u, "closing drops what is left");
+      ws_begin_here(9u);
+      CHECK(ev(NET_EV_PENDING) == 1u && ev(NET_EV_IRQ) == 0u && !g_nirq_asserted,
+            "the next user of the handle gets no interrupts unasked");
+
+      /* two handles */
+      world_reset(); connect_handle(2);
+      { struct altcp_pcb *two = g_last_pcb;
+        struct pbuf *p;
+        connect_handle(5);
+        ev_write(NET_EV_PENDING, 0xFFu);
+        (void)irq_mode(5, NET_IRQ_EVENTS);
+        CHECK(ev(NET_EV_IRQ) == 0x20u, "asking on an open handle: an event at once");
+        ev_write(NET_EV_IRQ, 0xFFu); ev_write(NET_EV_PENDING, 0xFFu);
+        p = make_pbuf("abc", 3u); (void)present(two, &p); g_poll();
+        CHECK(ev(NET_EV_PENDING) == 4u && !g_nirq_asserted, "handle 2 did not ask: PENDING only");
+        (void)irq_mode(0, NET_IRQ_LEVEL);
+        CHECK(g_nirq_asserted && ev(NET_EV_IRQ) == 0u, "the older level mode still works");
+        g_last_pcb->recv(g_last_pcb->arg, g_last_pcb, NULL, ERR_OK); g_poll();
+        CHECK(ev(NET_EV_IRQ) == 0x20u && ev(NET_EV_PENDING) == 0x24u, "a FIN on handle 5: an event");
+        ev_write(NET_EV_IRQ, 0x20u);
+        CHECK(g_nirq_asserted, "the level is not the handler's to clear");
+        (void)irq_mode(5, NET_IRQ_OFF);
+        CHECK(!g_nirq_asserted, "off");
+      }
+      net_service_init(3u, 0u); g_poll();
+      CHECK(irq_mode(0, NET_IRQ_EVENTS) == NET_ERR_UNSUPPORTED, "without registers, no event interrupts");
    }
 
    printf("== fuzz: WebSocket over random segments and reads ==\n");

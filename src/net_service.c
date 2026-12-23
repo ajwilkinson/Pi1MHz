@@ -32,6 +32,7 @@
 #include "config.h"
 #include "net_dns.h"            /* net_dns_lookup: the DHCP domain on bare names */
 #include "lib/textparse.h"     /* text_parse_ipv4_str, text_parse_port */
+#include "rpi/asm-helpers.h"       /* _disable_interrupts_cspr */
 #include "rpi/hwrng.h"             /* WebSocket keys and masks */
 #include "rpi/systimer.h"          /* RPI_GetSystemTime64 (ms clock for TNFS) */
 #include "lwip/opt.h"               /* LWIP_ALTCP_TLS, from lwipopts.h         */
@@ -126,6 +127,9 @@ typedef struct {
       wire header (net_ws.h), so reading it back needs a little state too. */
    ws_ctx_t          ws;            /* handshake + frame decoder            */
    bool              ws_requested;  /* the upgrade request has been sent    */
+   bool              tx_short;      /* a send could not all be queued: the
+                                       Beeb has the rest to send            */
+   bool              tx_room;       /* ...and there is room for more now    */
    uint8_t          *ws_ring;       /* its own RX ring: see net_ws_ack      */
    uint32_t          ws_unacked;    /* bytes received, window not yet reopened */
    uint64_t          ws_deadline;   /* us: give up waiting for its answer   */
@@ -173,6 +177,18 @@ static uint16_t net_ws_headers_len[NET_BEEB_HANDLES];
 static uint8_t  net_source;         /* nIRQ source id (emulator instance)   */
 static bool     net_enabled;        /* net_enable=1 in Pi1MHz.cfg           */
 static bool     net_irq_armed;      /* nIRQ opt-in (NET_CMD_IRQ); see below  */
+
+/* Events: see NET_EV_* in net_service.h.  Written by the main loop and by the
+   Beeb's acknowledging writes, which run in FIQ. */
+static uint8_t           net_ev_base;      /* FRED offset; 0 = no registers  */
+static volatile uint8_t  net_ev_pending;   /* NET_EV_PENDING, bit per handle */
+static volatile uint8_t  net_ev_irq;       /* NET_EV_IRQ                     */
+static uint8_t           net_ev_armed;     /* handles that may interrupt     */
+static uint32_t          net_ev_irq_us;    /* when net_ev_irq became nonzero */
+static bool              net_irq_level;    /* the level-triggered mode's part
+                                              of the line: net_update_irq    */
+/* What the last poll saw of each handle, to tell what the network changed. */
+static struct { uint32_t rx; uint8_t state; uint8_t flags; } net_ev_seen[NET_BEEB_HANDLES];
 
 /* One-slot command mailbox latched in FIQ, drained by the poll. */
 static service_latch_t   net_latch;
@@ -610,8 +626,11 @@ static err_t net_tcp_sent(void *arg, struct altcp_pcb *pcb, u16_t len)
 {
    net_handle_t *h = (net_handle_t *)arg;
    (void)pcb; (void)len;
-   if (h != NULL && net_is_ws(h))
+   if (h == NULL)
+      return ERR_OK;
+   if (net_is_ws(h))
       net_ws_answer(h);             /* there may be room for it now */
+   h->tx_room = h->tx_short;
    return ERR_OK;                   /* the Beeb re-issues send to make progress */
 }
 
@@ -1160,6 +1179,8 @@ static uint8_t send_core(net_handle_t *h, const uint8_t *src, uint32_t len, uint
          wifi_lwip_rx_kick();       /* a send usually precedes a reply */
       }
    }
+   h->tx_short = queued < len;      /* a send event when there is room */
+   h->tx_room  = false;
    *sent = queued;
    return NET_OK;
 }
@@ -1247,10 +1268,14 @@ static uint8_t do_recv_avail(const net_handle_t *h, uint32_t cp)
    return NET_OK;
 }
 
+static void net_event_forget(unsigned int idx);
+
 static uint8_t do_close(net_handle_t *h)
 {
-   if (h < &net_h[NET_BEEB_HANDLES])
+   if (h < &net_h[NET_BEEB_HANDLES]) {
       net_ws_headers_len[h - net_h] = 0u;
+      net_event_forget((unsigned int)(h - net_h));
+   }
    if (h->state == NET_ST_FREE) {
       /* Nothing to tear down, but clear any latched N: state so CLOSE is
        * always a way back to a usable handle. */
@@ -1501,6 +1526,8 @@ static uint8_t net_ws_send_core(net_handle_t *h, uint8_t type, const uint8_t *sr
                                 uint32_t len, uint32_t *took)
 {
    *took = 0u;
+   h->tx_short = true;                       /* until it is all queued, below */
+   h->tx_room  = false;
    if (h->state == NET_ST_ERROR)
       return h->last_err ? h->last_err : NET_ERR_CONN;
    if (h->state != NET_ST_CONNECTED || h->tpcb == NULL || h->url_phase != URL_READY)
@@ -1544,6 +1571,7 @@ static uint8_t net_ws_send_core(net_handle_t *h, uint8_t type, const uint8_t *sr
    wifi_lwip_rx_kick();
    if (h->ws_tx_left != 0u)
       return NET_PENDING;
+   h->tx_short = false;
    net_ws_answer(h);                         /* anything that had to wait */
    return NET_OK;
 }
@@ -2283,6 +2311,117 @@ static uint8_t do_ws_headers(const net_handle_t *h, uint32_t cp)
    return NET_OK;
 }
 
+/* ---- events (NET_EV_* registers) ----------------------------------------- */
+
+/* Show the event registers to the Beeb and set the nIRQ line to match.  With
+   interrupts masked, or in FIQ. */
+static void net_ev_publish(void)
+{
+   if (net_ev_base != 0u) {
+      Pi1MHz_MemoryWrite((uint32_t)net_ev_base + NET_EV_PENDING, net_ev_pending);
+      Pi1MHz_MemoryWrite((uint32_t)net_ev_base + NET_EV_IRQ, net_ev_irq);
+   }
+   services_irq_set(net_source, net_irq_level || net_ev_irq != 0u);
+}
+
+/* FIQ: the Beeb wrote an event register.  Each 1 bit clears that bit. */
+static void net_ev_write(unsigned int gpio)
+{
+   uint8_t clear = GET_DATA(gpio);
+   if (GET_ADDR(gpio) == (uint32_t)net_ev_base + NET_EV_PENDING)
+      net_ev_pending &= (uint8_t)~clear;
+   else
+      net_ev_irq &= (uint8_t)~clear;
+   net_ev_publish();
+}
+
+static void net_event(unsigned int idx)
+{
+   uint8_t      bit  = (uint8_t)(1u << idx);
+   unsigned int cpsr = _disable_interrupts_cspr();
+   net_ev_pending |= bit;
+   if ((net_ev_armed & bit) != 0u && net_ev_base != 0u) {
+      if (net_ev_irq == 0u)
+         net_ev_irq_us = RPI_GetSystemTime();
+      net_ev_irq |= bit;
+   }
+   net_ev_publish();
+   _set_interrupts(cpsr);
+}
+
+/* The handle is closing: whoever opens it next did not ask for interrupts. */
+static void net_event_forget(unsigned int idx)
+{
+   uint8_t      keep = (uint8_t)~(1u << idx);
+   unsigned int cpsr = _disable_interrupts_cspr();
+   net_ev_armed   &= keep;
+   net_ev_pending &= keep;
+   net_ev_irq     &= keep;
+   net_ev_publish();
+   _set_interrupts(cpsr);
+}
+
+/* Everything the network can change that a command would show.  Commands
+   change these too, so net_service_poll looks before each command to raise
+   events, and after it only to remember. */
+static void net_event_scan(bool raise)
+{
+   for (unsigned int i = 0; i < NET_BEEB_HANDLES; i++) {
+      const net_handle_t *h = &net_h[i];
+      uint8_t flags = (uint8_t)((h->dns_done ? 1u : 0u) | (h->rx_eof ? 2u : 0u)
+                                | (h->accept_ready ? 4u : 0u) | (h->ws.open ? 8u : 0u)
+                                | (h->tx_room ? 16u : 0u));
+      if (raise && h->state != NET_ST_FREE
+          && (h->rx_count != net_ev_seen[i].rx || h->state != net_ev_seen[i].state
+              || flags != net_ev_seen[i].flags))
+         net_event(i);
+      net_ev_seen[i].rx    = h->rx_count;
+      net_ev_seen[i].state = h->state;
+      net_ev_seen[i].flags = flags;
+   }
+}
+
+/* A Beeb with no handler installed would run nothing but its interrupt
+   dispatcher for as long as the line is held, so let go of one that has not
+   been answered, and stop those handles interrupting, or a message a second would
+   keep it stopped for good.  NET_EV_PENDING keeps the event. */
+#define NET_EV_IRQ_TIMEOUT_US  1000000u
+
+static void net_event_timeout(void)
+{
+   unsigned int cpsr;
+   if (net_ev_irq == 0u || RPI_GetSystemTime() - net_ev_irq_us < NET_EV_IRQ_TIMEOUT_US)
+      return;
+   cpsr = _disable_interrupts_cspr();
+   net_ev_armed &= (uint8_t)~net_ev_irq;
+   net_ev_irq = 0u;
+   net_ev_publish();
+   _set_interrupts(cpsr);
+}
+
+static uint8_t do_irq(const net_handle_t *h, uint32_t cp)
+{
+   unsigned int idx  = (unsigned int)(h - net_h);
+   uint8_t      mode = jim_rd8(cp + 1u);
+   if (mode != NET_IRQ_EVENTS) {
+      net_irq_armed = (mode != 0u);
+      if (mode == 0u) {
+         unsigned int cpsr = _disable_interrupts_cspr();
+         net_ev_armed &= (uint8_t)~(1u << idx);
+         net_ev_irq   &= (uint8_t)~(1u << idx);
+         net_ev_publish();
+         _set_interrupts(cpsr);
+      }
+      return NET_OK;
+   }
+   if (net_ev_base == 0u)
+      return NET_ERR_UNSUPPORTED;
+   net_ev_armed |= (uint8_t)(1u << idx);
+   if (h->state != NET_ST_FREE)      /* it may have something already */
+      net_event(idx);
+   return NET_OK;
+}
+
 /* Dispatch one latched command; returns the result byte for the Beeb. */
 static uint8_t net_dispatch(uint32_t cp, uint8_t data)
 {
@@ -2310,8 +2449,7 @@ static uint8_t net_dispatch(uint32_t cp, uint8_t data)
       case NET_CMD_UDP_SENDTO:   return do_udp_sendto(h, cp);
       case NET_CMD_UDP_RECVFROM: return do_udp_recvfrom(h, cp);
       case NET_CMD_COPY_PUBLIC:  return do_copy_public(cp);
-      case NET_CMD_IRQ:          net_irq_armed = (jim_rd8(cp + 1u) != 0u);
-                                 return NET_OK;
+      case NET_CMD_IRQ:          return do_irq(h, cp);
       case NET_CMD_URL_OPEN:     return do_url_open(h, cp);
       case NET_CMD_URL_READ:     return do_url_read(h, cp);
       case NET_CMD_URL_WRITE:    return do_url_write(h, cp);
@@ -2324,7 +2462,8 @@ static uint8_t net_dispatch(uint32_t cp, uint8_t data)
    }
 }
 
-/* Drive the shared nIRQ line: assert whenever any handle has buffered RX the
+/* Drive the shared nIRQ line.  Events hold it while net_ev_irq is not 0.  The
+   rest is NET_IRQ_LEVEL: assert whenever any handle has buffered RX the
    Beeb has not drained (level-triggered; the Beeb reads status/recv to learn
    which handle and clears it by draining).  Terminal states (EOF/error with
    no data) are discovered by polling and do not raise nIRQ in this stage.
@@ -2333,17 +2472,18 @@ static uint8_t net_dispatch(uint32_t cp, uint8_t data)
    installs no IRQ handler, so a level-triggered nIRQ that stays asserted while
    RX sits unread would lock the Beeb in an IRQ storm - disarmed by default,
    the line is held clear no matter how much RX is buffered. */
-static uint8_t net_irq_state;
 static void net_update_irq(void)
 {
-   uint8_t any = 0u;
+   bool any = false;
    if (net_irq_armed)                   /* the Beeb's handles only: it cannot
                                            read (so cannot clear) the rest */
       for (unsigned int i = 0; i < NET_BEEB_HANDLES; i++)
-         if (net_h[i].rx_count != 0u) { any = 1u; break; }
-   if (any != net_irq_state) {
-      services_irq_set(net_source, any != 0u);
-      net_irq_state = any;
+         if (net_h[i].rx_count != 0u) { any = true; break; }
+   if (any != net_irq_level) {
+      unsigned int cpsr = _disable_interrupts_cspr();
+      net_irq_level = any;
+      net_ev_publish();
+      _set_interrupts(cpsr);
    }
 }
 
@@ -2727,6 +2867,9 @@ static void net_service_poll(void)
       net_ping_cancel();             /* and any utility still in flight      */
       net_time_cancel();
       net_irq_armed = false;         /* a reset removes any Beeb IRQ handler */
+      for (unsigned int i = 0; i < NET_BEEB_HANDLES; i++)
+         net_event_forget(i);
+      net_event_scan(false);
       net_reset_pending = false;
       net_debug_mark(4u);
       /* Deliberately do NOT clear net_latch here.  A command the FIQ latches
@@ -2737,16 +2880,20 @@ static void net_service_poll(void)
          returns a clean bit-7-clear result and BUSY always clears. */
    }
 
+   net_event_scan(true);
    if (service_latch_pending(&net_latch)) {
       uint32_t cp, addr;
       uint8_t  data;
       service_latch_take(&net_latch, &cp, &addr, &data);
       net_debug_mark(5u);
-      Pi1MHz_MemoryWrite(addr, net_dispatch(cp, data));
+      data = net_dispatch(cp, data);
+      net_event_scan(false);
+      Pi1MHz_MemoryWrite(addr, data);
       net_debug_mark(6u);
    }
 
    net_update_irq();
+   net_event_timeout();
 }
 
 /* ---- URL sessions for Pi-side clients (net_service.h) -------------------- */
@@ -2837,8 +2984,8 @@ uint16_t net_capi_http_code(int hi)
 
 void net_service_init(uint8_t instance, uint8_t address)
 {
-   (void)address;                   /* the services framework owns the base */
    net_source = instance;
+   net_ev_base = 0u;
 
    {
       net_enabled = config_get_bool("net_enable");
@@ -2881,4 +3028,11 @@ void net_service_init(uint8_t instance, uint8_t address)
    Pi1MHz_Register_Poll(net_service_poll, "net");
 
    services_irq_set(net_source, false);   /* start with our nIRQ line clear */
+
+   if (net_enabled && address != 0u) {
+      net_ev_base = address;
+      Pi1MHz_Register_Memory(WRITE_FRED, address + NET_EV_PENDING, net_ev_write);
+      Pi1MHz_Register_Memory(WRITE_FRED, address + NET_EV_IRQ, net_ev_write);
+      Pi1MHz_MemoryWrite((uint32_t)address + NET_EV_ID, NET_EV_ID_VALUE);
+   }
 }

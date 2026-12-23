@@ -136,7 +136,11 @@ void net_time_cancel(void);
 #define NET_CMD_STATUS       54u
 #define NET_CMD_UDP_SENDTO   55u
 #define NET_CMD_UDP_RECVFROM 56u
-#define NET_CMD_IRQ          57u   /* [1] 0=disarm (default) / 1=arm nIRQ     */
+#define NET_CMD_IRQ          57u   /* [1] NET_IRQ_*                           */
+#define NET_IRQ_OFF          0u    /* neither of these (default)              */
+#define NET_IRQ_LEVEL        1u    /* nIRQ is held while ANY handle has unread data */
+#define NET_IRQ_EVENTS       2u    /* nIRQ for each event on THIS handle, until it
+                                      closes: see the event registers         */
 #define NET_CMD_COPY_PUBLIC  58u   /* internal: scratch -> public 64K JIM     */
 /* Layer 2 - the N: device: open a URL like a file (Stage 2). */
 #define NET_CMD_URL_OPEN     60u   /* in [2..] URL (0-term); scheme picks adapter */
@@ -149,6 +153,28 @@ void net_time_cancel(void);
 #define NET_CMD_WS_RECV      66u
 #define NET_CMD_WS_SEND      67u
 #define NET_CMD_WS_HEADERS   68u
+
+/* The event registers, in FRED at net_addr (&FC18 as shipped).  An interrupt
+   handler cannot use the services port, because the program it interrupted may
+   be part way through using it.  These it can.
+
+   An event means that the network changed something on a handle, so that a
+   command on it has something new to say: data, a finished or failed open, a
+   lookup, a connection to accept, a close, or room to send more after a send
+   that could not take everything.  It does not say which.
+
+   Bit N is handle N.  An event sets it in PENDING, for the program, and, after
+   NET_IRQ_EVENTS on that handle, in IRQ, for the interrupt handler.  nIRQ is
+   low while IRQ is not 0.  Writing a register clears the bits written as 1, so
+   writing back what was read cannot lose an event.  Clear PENDING before
+   reading the handle, not after, and read until nothing is waiting.
+   If nothing clears IRQ for a second, it clears itself and those handles stop
+   interrupting, as if by NET_IRQ_OFF: otherwise a missing handler would stop the
+   Beeb for good. */
+#define NET_EV_PENDING       0u
+#define NET_EV_IRQ           1u
+#define NET_EV_ID            2u    /* reads NET_EV_ID_VALUE: they are there   */
+#define NET_EV_ID_VALUE      0xA9u
 
 /* Socket type (open [1]). */
 #define NET_TYPE_TCP         0u

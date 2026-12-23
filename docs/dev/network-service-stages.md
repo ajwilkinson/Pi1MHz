@@ -102,6 +102,10 @@ These were settled during planning and bind all stages:
          and drives Pi1MHz_nIRQ_ASSERT/CLEAR. */
       void services_irq_set(uint8_t source, bool asserted);
 
+  *Since superseded for net events:* an interrupt handler cannot issue `net_status`
+  while the program it interrupted is using the services port, so the net service
+  has event registers at `net_addr` - see [net-service.md](net-service.md#events).
+
   New services route their IRQ through `services_irq_set` and expose detail
   via their own status command, never a new FRED byte. (If a services-wide
   IRQ *status* register is ever wanted, design it into the framework from

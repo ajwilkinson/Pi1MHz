@@ -85,7 +85,7 @@ plus `_addr`:
 | `usb_addr` | (none) | USB MTP file access |
 | `wifi_addr` | (none) | WiFi stack |
 | `aun_addr` | (none) | Econet-over-WiFi engine |
-| `net_addr` | (none) | Network sockets for the Beeb (also needs `net_enable`) |
+| `net_addr` | `0x18` | Network sockets for the Beeb (also needs `net_enable`). The address is their event registers, `&FC18-&FC1A`; the NetEvent ROM needs them at `0x18` |
 | `WiFiSvc_addr` | (none) | The 1MHz-WiFi ROM's service (also needs `wifi_service_enable`) |
 | `fujinet_addr` | (none) | The FujiNet device for fn-rom |
 | `secure_addr` | (none) | The SSH service, only in builds made with it (`-DPI1MHZ_SSH=ON`) |
