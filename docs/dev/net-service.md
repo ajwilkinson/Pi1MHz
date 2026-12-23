@@ -32,7 +32,8 @@ The command block for handle N (0-7, `NET_BEEB_HANDLES`; 8-15 answer `&23` `NET_
 4. Poll `&FCAA`: **bit 7 set = busy**, the poll hasn't run yet - spin. Then the
    byte is the result: `&00`=OK, `&01`=`NET_PENDING` (async in progress -
    re-dispatch), `&20`=EOF, `&21..&3F`=errors, `&28`=`NET_ERR_DISABLED`,
-   `&2A..&2F` TCP failure detail, `&30` HTTP status not 2xx, `&31` TLS.
+   `&2A..&2F` TCP failure detail, `&30` HTTP status not 2xx (a WebSocket
+   refused), `&31` TLS, `&32` the peer broke the WebSocket protocol.
 5. Result fields (resolved IP, byte counts, status) are read back from the
    block through the data port. Bulk payload lives in a JIM data buffer
    addressed by a 24-bit offset in the command block.
@@ -71,6 +72,14 @@ Layer 2 - the N: device (open a URL like a file):
 | 63 | url_close | |
 | 64 | url_status | `[1..4]` FujiNet **DVSTAT** {bytes_waiting_lo, hi, connected, error}; then native `[5]` state, `[6]` flags, `[7..8]` HTTP code |
 
+WebSocket messages, on a handle opened with `WS:` or `WSS:`:
+
+| # | Command | Notes |
+|---|---------|-------|
+| 66 | ws_recv | `[1..3]` max, `[4..7]` JIM dst → `[1..3]` read, `[8]` type (1 text, 2 binary, 255 nothing waiting), `[9]` bit 0 = this message is not finished, ask again (even after 0 bytes); at EOF `[10..11]` close code |
+| 67 | ws_send | `[1..3]` len, `[4..7]` JIM src, `[8]` type (1 text, 2 binary): one whole message. `NET_PENDING` until all of it is queued; re-issue it unchanged |
+| 68 | ws_headers | `[1..3]` len, `[4..7]` JIM src: extra `Name: value` CR LF lines (up to 1024 bytes) for this handle's next WebSocket open, such as `Authorization`. Used once |
+
 Schemes: `TCP:` (raw stream wrapper), `HTTP:`/`HTTPS:` (GET + header-strip + status; HTTPS default port 443),
 `UDP:` (connectionless - `url_open` binds an ephemeral local port and remembers
 the URL's host:port; `url_write` sends a datagram there, `url_read` returns the
@@ -89,12 +98,27 @@ gives the Beeb clean text - for BBSs/MUDs; url_write escapes outbound 0xFF as IA
 sends GET (POST/PUT/DELETE/HEAD are Pi-side C API only); chunked transfer
 encoding is not implemented. TCP:/UDP: need an explicit `:port` (TNFS: 16384, TELNET: 23).
 
+`WS:`/`WSS:` (default ports 80 and 443) are a WebSocket client, RFC 6455, in
+`src/net_ws.[ch]`: `url_open` is done once the server has accepted the upgrade.
+The service does the framing and masking and answers pings and closes, so the
+Beeb sees whole messages. `ws_recv` never crosses from one message into the
+next; `url_read` runs them together, and `url_write` sends each call as one text
+message. `url_status` counts the few bytes of frame header still in the ring in
+its bytes waiting. The close code is 1005 if the server gave none and 1006 if the
+connection just ended. No extensions (so no compression), no subprotocol check,
+and text is not checked to be UTF-8. No redirects: a 3xx is `&30`.
+
 ## Design notes
 
 - **RX**: an 8 KB per-handle NOINIT ring. TCP is a byte stream; UDP holds
   `[4 ip][2 port][2 len][payload]` records. Drop-free back-pressure - `recv_cb`
   returns `ERR_MEM` (without freeing) to park a pbuf lwIP re-presents once the
   Beeb drains, and the advertised window is clamped to the ring.
+- **WebSocket RX**: a 64 KB ring of its own, allocated by the open. It holds a
+  full TCP window, so nothing is ever refused; the window reopens as the Beeb
+  reads. Refusing a segment makes lwIP drop the ones behind it, and the sender's
+  retransmission backoff then grows with every stall (seen on the host with real
+  lwIP: a 64 KB message timed out after 10 s, and takes 0.02 s this way).
 - **nIRQ**: **opt-in** (`irq`, command 57) and **disarmed by default**. When
   armed it is level-triggered via `services_irq_set` - asserted while any handle
   has unread RX, cleared when drained. A purely polling client (NETDEMO/NETHTTP)
@@ -127,4 +151,10 @@ encoding is not implemented. TCP:/UDP: need an explicit `:port` (TNFS: 16384, TE
 - **nIRQ**: opt-in (`irq`, 57), default disarmed - see Design notes; a stuck
   nIRQ froze the Beeb when asserted for a polling client, fixed 2026-08-03.
 - HTTPS: implemented (see STATUS above).
+- **WebSocket (66-68): host-tested only, not yet run on a Pi.** `src/tests/net`,
+  and this service with real lwIP and mbedTLS on a Linux tap device against the
+  Python `websockets` server: `ws://` and `wss://`, messages of 0 to 200,000
+  bytes both ways, fragments, pings, closes from both ends, a refusal and an
+  untrusted certificate. `beeb/net/NETWS.BAS` ran against the same thing from an
+  emulated Model B and Master.
 - Not started: a native sideways-ROM `*`-command API.

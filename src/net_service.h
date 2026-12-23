@@ -16,7 +16,8 @@
   like the AUN TX/TX_POLL and FAT idioms.
 
   Implemented here: raw TCP/UDP sockets + DNS + listen/accept (45-57), and the
-  N: device verbs (60-64) with TCP/HTTP/UDP/TNFS/TELNET adapters.
+  N: device verbs (60-64) with TCP/HTTP/UDP/TNFS/TELNET/WS adapters, and the
+  WebSocket verbs (66-68).
 
   ---- Command block layout (offsets from the page-aligned command pointer,
        multi-byte fields little-endian) --------------------------------------
@@ -47,6 +48,23 @@
     status(54)  out: [1] state (net_state_t), [2] flags (NET_FLAG_*),
                      [3..6] remote IPv4, [7..8] remote port,
                      [9..11] bytes waiting in the RX ring
+
+    WebSocket: url_open (60) a WS:// or WSS:// URL, then
+    ws_recv(66) in : [1..3] max length, [4..7] JIM dest offset
+                out: [1..3] bytes read, [8] message type (NET_WS_TEXT /
+                     NET_WS_BINARY, or NET_WS_NONE: nothing waiting),
+                     [9] flags (NET_WS_MORE: this message is not finished -
+                     ask again, even after 0 bytes), and with NET_EOF
+                     [10..11] the server's close code
+                Never returns bytes of two messages at once.
+    ws_send(67) in : [1..3] length, [4..7] JIM source offset, [8] type
+                One whole message.  NET_PENDING until all of it is queued:
+                re-issue it unchanged, leaving the source alone.
+    ws_headers(68) in : [1..3] length, [4..7] JIM source offset
+                Extra "Name: value" CR LF lines for this handle's next
+                WebSocket open.  Used once; close (53/63) drops them.
+    url_read, url_write, url_status and url_close work too: read runs the
+    messages together, write sends one text message, close says goodbye first.
 
   Every result is a single byte read back from the command register:
     0x00        OK
@@ -127,6 +145,10 @@ void net_time_cancel(void);
 #define NET_CMD_URL_CLOSE    63u
 #define NET_CMD_URL_STATUS   64u   /* [1..4] DVSTAT {waiting_lo,hi,connected,error},
                                       [5] state, [6] flags, [7..8] HTTP code       */
+/* WebSocket messages, on a handle opened with a WS:// or WSS:// URL. */
+#define NET_CMD_WS_RECV      66u
+#define NET_CMD_WS_SEND      67u
+#define NET_CMD_WS_HEADERS   68u
 
 /* Socket type (open [1]). */
 #define NET_TYPE_TCP         0u
@@ -138,6 +160,14 @@ void net_time_cancel(void);
 #define NET_URL_HTTP         2u
 #define NET_URL_TNFS         3u
 #define NET_URL_TELNET       4u
+#define NET_URL_WS           5u
+
+/* ws_recv / ws_send message type ([8]) and ws_recv flags ([9]). */
+#define NET_WS_TEXT          1u
+#define NET_WS_BINARY        2u
+#define NET_WS_NONE          0xFFu
+#define NET_WS_MORE          0x01u
+#define NET_WS_HEADERS_MAX   1024u /* ws_headers: longest set of lines      */
 
 /* url_open open-mode byte ([1]) - FujiNet aux1 encoding (network_open) */
 #define NET_OPEN_READ        4u    /* read-only  (0 also treated as read)  */
@@ -164,6 +194,7 @@ void net_time_cancel(void);
 #define NET_ERR_TCP_IF       0x2Fu /* network interface rejected the operation  */
 #define NET_ERR_HTTP_STATUS  0x30u /* HTTP response was not successful          */
 #define NET_ERR_TLS          0x31u /* https: no CA bundle, or the server's certificate did not verify */
+#define NET_ERR_WS           0x32u /* the peer broke the WebSocket protocol     */
 /* NET_PENDING is bit-7-CLEAR on purpose.  Bit 7 set means "the command was
    latched in FIQ but the main-loop poll has not produced a result yet" - the
    Beeb spins on it (the FAT-service "BMI wait" idiom) and it clears within one

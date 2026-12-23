@@ -127,6 +127,7 @@ def main():
         'PRINT"*EXEC NETTNFS  - TNFS list + read"\r'
         'PRINT"*EXEC NETTNFW  - TNFS write"\r'
         'PRINT"*EXEC NETTEL   - TELNET (IAC filter)"\r'
+        'PRINT"*EXEC NETWS    - WebSocket terminal"\r'
         'PRINT"*EXEC NETAUN   - AUN immediates (needs AUNFS ROM)"\r'
         'PRINT"(set net_enable=1 in Pi1MHz.cfg)"\r'
     )
@@ -140,6 +141,7 @@ def main():
         File("NETTNFS", to_cr(read("NETTNFS.BAS"))),
         File("NETTNFW", to_cr(read("NETTNFSW.BAS"))),
         File("NETTEL", to_cr(read("NETTEL.BAS"))),
+        File("NETWS", to_cr(read("NETWS.BAS"))),
         File("NETAUN", to_cr(read("NETAUN.BAS"))),
     ]
 

@@ -8,6 +8,7 @@
 #include "lwip/err.h"
 #define TCP_WRITE_FLAG_COPY 0x01
 #define TCP_MSS 1460
+#define TCP_WND (44 * TCP_MSS)
 struct tcp_pcb;
 u16_t tcp_sndbuf(const struct tcp_pcb *pcb);
 err_t tcp_write(struct tcp_pcb *pcb, const void *dataptr, u16_t len, u8_t apiflags);
