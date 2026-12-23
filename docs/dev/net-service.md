@@ -118,24 +118,34 @@ at registers in FRED at `net_addr` (`&FC18` as shipped):
 | `&FC18` | pending | bit N: something happened on handle N. For the program |
 | `&FC19` | interrupt | the same, for handles that asked with command 57 mode 2; nIRQ is low while it is not 0. For the interrupt handler |
 | `&FC1A` | ID | reads `&A9` when the registers are there |
+| `&FC1B` | opened | an open worked |
+| `&FC1C` | message | there is something to read: for a WebSocket, a whole message |
+| `&FC1D` | closed | an open connection has ended, for any reason |
+| `&FC1E` | failed | an open did not work |
 
 Writing a register clears the bits written as 1, so `LDA &FC19 : STA &FC19`
 answers an interrupt and loses nothing that arrives in between. An event is
 anything the network did that a command would now show: data, a finished or
 failed open, a lookup, a connection to accept, a close, or room for the rest of
-a send. It does not say which. Pings and the Beeb's own commands raise none.
-A WebSocket open, or any other, goes forward only when it is re-issued: do that on
-each event, and now and then without one, since a timeout raises none.
+a send. The first two registers do not say which; the last four do. Pings and the Beeb's own commands raise none.
+An open goes forward only when it is re-issued. For a URL open on a handle with mode
+2 on, the Pi does that itself, until opened or failed.
+
+`message` comes back when a read leaves another waiting, without an interrupt, and
+goes when nothing is left. So clear it, read one message, and look again.
 
 The handler must not run a command. The services port is one address pointer and
 one result register, and the program it interrupted may be half way through using
 them. It answers the interrupt and sets a flag. The program then clears its flag,
 clears `&FC18`, and reads the handle until nothing is waiting, in that order.
 
-Three ways to use them:
+Four ways to use them:
 
 - **No interrupts**: look at `&FC18`, one byte, as often as you like. Often enough.
-- **NetEvent ROM** (`beeb/netevent-rom`): `*NETEVENT <handle>` turns events into the
+- **A BASIC procedure that runs by itself** (`beeb/netevent-rom`): `*ONNET 0 MESSAGE
+  PROCmessage`, on a Model B with BASIC II. See that directory's README, and
+  `beeb/net/ONNET.BAS`.
+- **NetEvent ROM, for machine code**: `*NETEVENT <handle>` turns events into the
   MOS's user event, `EVNTV` with A=9 and Y=the handles. It answers service call 5, so
   takes no vector and no RAM.
 - **Your own handler** on `IRQ2V`. `beeb/net/NETEVT.BAS` has one, and one for the ROM's
@@ -197,5 +207,8 @@ handler costs a second and not the machine.
 - **Events: host-tested and run in an emulator, not yet on a Pi.** `src/tests/net`;
   and jsbeeb as a Model B and a Master, with this service answering its bus and
   real WebSocket traffic: 60 messages at random times, all received in order,
-  with the ROM and without it. The registers' timing on a real bus is untested.
+  with the ROM and without it. `*ONNET` on the Model B: 60 messages and 158 echoes
+  of its own sends, each delivered once and in order to a procedure while the
+  program checked its own arithmetic, and again while it wrote and read files on
+  disc. The registers' timing on a real bus is untested.
 - Not started: a native sideways-ROM `*`-command API.

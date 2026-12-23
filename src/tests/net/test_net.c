@@ -2156,6 +2156,55 @@ int main(void)
       CHECK(ev(NET_EV_PENDING) == 1u && ev(NET_EV_IRQ) == 0u && !g_nirq_asserted,
             "the next user of the handle gets no interrupts unasked");
 
+      /* what happened */
+      #define KINDS() (ev(NET_EV_OPENED) | ev(NET_EV_MESSAGE) << 1 | ev(NET_EV_CLOSED) << 2 | ev(NET_EV_FAILED) << 3)
+      #define DONE(reg) ev_write((reg), 1u)
+      world_reset(); (void)irq_mode(0, NET_IRQ_EVENTS);
+      ws_begin_here(9u);
+      CHECK(KINDS() == 0u, "connected, not yet opened");
+      ws_accept(9u, "\x81\x01" "a\x81", 4u); g_poll();
+      CHECK(KINDS() == 3u && g_nirq_asserted, "the Pi finishes the open by itself, with a message already there");
+      DONE(NET_EV_OPENED); DONE(NET_EV_MESSAGE); ev_write(NET_EV_IRQ, 1u);
+      CHECK(KINDS() == 0u, "each cleared by writing it back");
+      ws_rx("\x01", 1u); g_poll();
+      CHECK(ev(NET_EV_MESSAGE) == 1u, "one waits already: said again");
+      DONE(NET_EV_MESSAGE); ev_write(NET_EV_IRQ, 1u);
+      ws_rx("b\x81\x01" "c", 4u); g_poll(); DONE(NET_EV_MESSAGE); ev_write(NET_EV_IRQ, 1u);
+      (void)ws_recv_cmd(0, BUF, 9u);
+      CHECK(ev(NET_EV_MESSAGE) == 1u && !g_nirq_asserted, "reading one of three: another is waiting, no interrupt");
+      DONE(NET_EV_MESSAGE); (void)ws_recv_cmd(0, BUF, 9u);
+      CHECK(ev(NET_EV_MESSAGE) == 1u, "two of three: one more");
+      (void)ws_recv_cmd(0, BUF, 9u);
+      CHECK(ev(NET_EV_MESSAGE) == 0u, "the last read takes it away");
+      ws_rx("\x01\x02xy", 4u); g_poll();
+      CHECK(ev(NET_EV_MESSAGE) == 0u, "half of a message is not one");
+      ws_rx("\x80\x04zz", 4u); g_poll();
+      CHECK(ev(NET_EV_MESSAGE) == 0u, "nor with its last frame begun");
+      ws_rx("zz", 2u); g_poll();
+      CHECK(ev(NET_EV_MESSAGE) == 1u, "all of it is");
+      DONE(NET_EV_MESSAGE); (void)ws_recv_cmd(0, BUF, 1u);
+      CHECK(ev(NET_EV_MESSAGE) == 1u, "read in part: the rest is waiting");
+      ws_rx("\x88\x00", 2u); g_poll();
+      CHECK(KINDS() == 6u, "closed, with the rest still to read");
+      DONE(NET_EV_CLOSED); ev_write(NET_EV_IRQ, 1u); g_poll();
+      CHECK(ev(NET_EV_CLOSED) == 0u && !g_nirq_asserted, "closed once");
+      (void)issue(NET_CMD_URL_CLOSE, 0);
+      CHECK(KINDS() == 0u, "closing the handle drops them");
+
+      (void)irq_mode(0, NET_IRQ_EVENTS); ws_begin_here(9u); ev_write(NET_EV_IRQ, 1u);
+      ws_rx("HTTP/1.1 403 No\r\n\r\n", 19u); g_poll();
+      CHECK(KINDS() == 8u && g_nirq_asserted, "refused: failed, and not closed");
+      ws_url("WS://1.2.3.4/");
+      CHECK(issue(NET_CMD_URL_OPEN, 0) == NET_ERR_HTTP_STATUS, "the reason is there for the asking");
+      (void)issue(NET_CMD_URL_CLOSE, 0);
+      (void)irq_mode(0, NET_IRQ_EVENTS); ws_begin_here(9u); ev_write(NET_EV_IRQ, 1u);
+      g_now_us += 16000000u; g_poll();
+      CHECK(KINDS() == 8u && g_nirq_asserted, "no answer: failed");
+      (void)issue(NET_CMD_URL_CLOSE, 0);
+      ws_begin_here(9u);
+      g_now_us += 16000000u; g_poll();
+      CHECK(KINDS() == 0u, "without event interrupts an open waits to be re-issued");
+
       /* two handles */
       world_reset(); connect_handle(2);
       { struct altcp_pcb *two = g_last_pcb;

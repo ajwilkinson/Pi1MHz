@@ -170,11 +170,27 @@ void net_time_cancel(void);
    reading the handle, not after, and read until nothing is waiting.
    If nothing clears IRQ for a second, it clears itself and those handles stop
    interrupting, as if by NET_IRQ_OFF: otherwise a missing handler would stop the
-   Beeb for good. */
+   Beeb for good.
+
+   The next four say what happened, for the same handles and cleared the same
+   way.  A handle gets one of OPENED and FAILED, for each open; MESSAGE whenever
+   there is something to read; and CLOSED once, when an open connection ends for
+   any reason.  MESSAGE waits for a whole WebSocket message.  It comes back after
+   a read that leaves another waiting, without an interrupt, and goes when nothing
+   is left.  So a program can read one message each time MESSAGE is set, clearing
+   it first, and will see each message once.
+
+   With NET_IRQ_EVENTS, a URL open that answers NET_PENDING carries on by itself
+   until OPENED or FAILED: there is no need to re-issue it. */
 #define NET_EV_PENDING       0u
 #define NET_EV_IRQ           1u
 #define NET_EV_ID            2u    /* reads NET_EV_ID_VALUE: they are there   */
 #define NET_EV_ID_VALUE      0xA9u
+#define NET_EV_OPENED        3u
+#define NET_EV_MESSAGE       4u
+#define NET_EV_CLOSED        5u
+#define NET_EV_FAILED        6u
+#define NET_EV_REGISTERS     7u
 
 /* Socket type (open [1]). */
 #define NET_TYPE_TCP         0u

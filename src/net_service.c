@@ -183,12 +183,15 @@ static bool     net_irq_armed;      /* nIRQ opt-in (NET_CMD_IRQ); see below  */
 static uint8_t           net_ev_base;      /* FRED offset; 0 = no registers  */
 static volatile uint8_t  net_ev_pending;   /* NET_EV_PENDING, bit per handle */
 static volatile uint8_t  net_ev_irq;       /* NET_EV_IRQ                     */
+static volatile uint8_t  net_ev_kind[NET_EV_REGISTERS];   /* NET_EV_OPENED on */
 static uint8_t           net_ev_armed;     /* handles that may interrupt     */
 static uint32_t          net_ev_irq_us;    /* when net_ev_irq became nonzero */
 static bool              net_irq_level;    /* the level-triggered mode's part
                                               of the line: net_update_irq    */
 /* What the last poll saw of each handle, to tell what the network changed. */
-static struct { uint32_t rx; uint8_t state; uint8_t flags; } net_ev_seen[NET_BEEB_HANDLES];
+static struct { uint32_t rx; uint8_t state; uint8_t flags; bool open, ended; } net_ev_seen[NET_BEEB_HANDLES];
+/* URL opens the Pi is carrying on with itself: NET_IRQ_EVENTS. */
+static struct { bool going; uint8_t mode; char url[NET_MAX_HOSTNAME]; } net_ev_open[NET_BEEB_HANDLES];
 
 /* One-slot command mailbox latched in FIQ, drained by the poll. */
 static service_latch_t   net_latch;
@@ -1269,6 +1272,7 @@ static uint8_t do_recv_avail(const net_handle_t *h, uint32_t cp)
 }
 
 static void net_event_forget(unsigned int idx);
+static void net_event_open(const net_handle_t *h, const char *url, uint8_t mode, uint8_t r);
 
 static uint8_t do_close(net_handle_t *h)
 {
@@ -1932,7 +1936,10 @@ static uint8_t do_url_open(net_handle_t *h, uint32_t cp)
 {
    const char *url = service_string_ok(cp + 2u, NET_MAX_HOSTNAME)
                      ? (const char *)&Pi1MHz->JIM_ram[cp + 2u] : NULL;
-   return url_open_core(h, url, jim_rd8(cp + 1u), NULL);
+   uint8_t mode = jim_rd8(cp + 1u);
+   uint8_t r    = url_open_core(h, url, mode, NULL);
+   net_event_open(h, url, mode, r);
+   return r;
 }
 
 /* The count the Beeb's command block reports; NET_NO_COUNT leaves it as it
@@ -2320,6 +2327,8 @@ static void net_ev_publish(void)
    if (net_ev_base != 0u) {
       Pi1MHz_MemoryWrite((uint32_t)net_ev_base + NET_EV_PENDING, net_ev_pending);
       Pi1MHz_MemoryWrite((uint32_t)net_ev_base + NET_EV_IRQ, net_ev_irq);
+      for (unsigned int k = NET_EV_OPENED; k < NET_EV_REGISTERS; k++)
+         Pi1MHz_MemoryWrite((uint32_t)net_ev_base + k, net_ev_kind[k]);
    }
    services_irq_set(net_source, net_irq_level || net_ev_irq != 0u);
 }
@@ -2327,12 +2336,28 @@ static void net_ev_publish(void)
 /* FIQ: the Beeb wrote an event register.  Each 1 bit clears that bit. */
 static void net_ev_write(unsigned int gpio)
 {
-   uint8_t clear = GET_DATA(gpio);
-   if (GET_ADDR(gpio) == (uint32_t)net_ev_base + NET_EV_PENDING)
-      net_ev_pending &= (uint8_t)~clear;
-   else
-      net_ev_irq &= (uint8_t)~clear;
+   uint8_t      keep = (uint8_t)~GET_DATA(gpio);
+   unsigned int reg  = (unsigned int)(GET_ADDR(gpio) - net_ev_base);
+   if (reg == NET_EV_PENDING)
+      net_ev_pending &= keep;
+   else if (reg == NET_EV_IRQ)
+      net_ev_irq &= keep;
+   else if (reg >= NET_EV_OPENED && reg < NET_EV_REGISTERS)
+      net_ev_kind[reg] &= keep;
    net_ev_publish();
+}
+
+/* Set or clear a handle's bit in one of the registers that say what happened. */
+static void net_event_kind(unsigned int idx, unsigned int kind, bool set)
+{
+   uint8_t      bit  = (uint8_t)(1u << idx);
+   unsigned int cpsr = _disable_interrupts_cspr();
+   if (set)
+      net_ev_kind[kind] |= bit;
+   else
+      net_ev_kind[kind] &= (uint8_t)~bit;
+   net_ev_publish();
+   _set_interrupts(cpsr);
 }
 
 static void net_event(unsigned int idx)
@@ -2357,8 +2382,109 @@ static void net_event_forget(unsigned int idx)
    net_ev_armed   &= keep;
    net_ev_pending &= keep;
    net_ev_irq     &= keep;
+   for (unsigned int k = NET_EV_OPENED; k < NET_EV_REGISTERS; k++)
+      net_ev_kind[k] &= keep;
    net_ev_publish();
    _set_interrupts(cpsr);
+   net_ev_seen[idx].open  = false;
+   net_ev_seen[idx].ended = false;
+   net_ev_open[idx].going = false;
+}
+
+/* An open that is not finished carries on without the Beeb if it asked for
+   events.  One that failed says so here, as the handle may not show it. */
+static void net_event_open(const net_handle_t *h, const char *url, uint8_t mode, uint8_t r)
+{
+   unsigned int idx = (unsigned int)(h - net_h);
+   net_ev_open[idx].going = (r == NET_PENDING && (net_ev_armed & (1u << idx)) != 0u);
+   if (net_ev_open[idx].going && url != net_ev_open[idx].url) {
+      net_ev_open[idx].mode = mode;
+      snprintf(net_ev_open[idx].url, sizeof net_ev_open[idx].url, "%s", url);
+   }
+   if (r != NET_PENDING && r != NET_OK)
+      net_event_kind(idx, NET_EV_FAILED, true);
+}
+
+static void net_event_open_poll(void)
+{
+   for (unsigned int i = 0; i < NET_BEEB_HANDLES; i++)
+      if (net_ev_open[i].going) {
+         const char *url  = net_ev_open[i].url;
+         uint8_t     mode = net_ev_open[i].mode;
+         uint8_t     r    = url_open_core(&net_h[i], url, mode, NULL);
+         net_event_open(&net_h[i], url, mode, r);
+         if (r != NET_PENDING && r != NET_OK)
+            net_event(i);                    /* net_event_scan sees one that worked */
+      }
+}
+
+/* Is there something whole to read?  For a WebSocket, a message all in the
+   ring, or as much of one as is going to fit or to come. */
+static bool net_readable(const net_handle_t *h)
+{
+   uint32_t at = 0u;
+   bool     in = h->ws_rd_frame;
+   bool     fin = h->ws_rd_fin;
+   uint32_t len = h->ws_rd_left;
+   if (h->rx_count == 0u)
+      return false;
+   if (!net_is_ws(h) || h->rx_eof || h->state == NET_ST_ERROR
+       || h->rx_count >= NET_RX_RING_LARGE / 2u)
+      return true;
+   for (;;) {
+      if (!in) {
+         uint8_t hdr[WS_HDR_MAX];            /* net_ws only stores whole headers */
+         if (at >= h->rx_count)
+            return false;
+         for (unsigned int i = 0; i < sizeof hdr; i++)
+            hdr[i] = ring_buf(h)[(h->rx_tail + at + i) & ring_mask(h)];
+         at += (uint32_t)ws_header_size(hdr[1]);
+         fin = (hdr[0] & 0x80u) != 0u;
+         len = ws_header_payload(hdr);
+      }
+      if (len > h->rx_count - at)
+         return false;
+      if (fin)
+         return true;
+      at += len;
+      in  = false;
+   }
+}
+
+/* Say what happened to a handle since the last look: true if anything did. */
+static bool net_event_what(unsigned int i, const net_handle_t *h)
+{
+   bool open  = net_ev_seen[i].open;
+   bool ended = h->rx_eof || h->state == NET_ST_ERROR;
+   bool any   = false;
+   if (h->state == NET_ST_FREE)
+      return false;                          /* net_event_forget did the rest */
+   if (!open) {
+      if (h->is_url ? (h->url_phase == URL_READY) : (h->state == NET_ST_CONNECTED)) {
+         net_ev_seen[i].open = true;
+         net_event_kind(i, NET_EV_OPENED, true);
+         any = true;
+      } else {
+         /* a URL's failure comes from its open: net_event_open */
+         if (!h->is_url && ended && net_ev_seen[i].state != h->state) {
+            net_event_kind(i, NET_EV_FAILED, true);
+            any = true;
+         }
+         return any;
+      }
+   }
+   ended = ended && !net_ev_seen[i].ended;
+   if (!open || ended || h->rx_count != net_ev_seen[i].rx) {
+      bool readable = net_readable(h);
+      net_event_kind(i, NET_EV_MESSAGE, readable);
+      any |= readable;
+   }
+   if (ended) {
+      net_ev_seen[i].ended = true;
+      net_event_kind(i, NET_EV_CLOSED, true);
+      any = true;
+   }
+   return any;
 }
 
 /* Everything the network can change that a command would show.  Commands
@@ -2371,8 +2497,10 @@ static void net_event_scan(bool raise)
       uint8_t flags = (uint8_t)((h->dns_done ? 1u : 0u) | (h->rx_eof ? 2u : 0u)
                                 | (h->accept_ready ? 4u : 0u) | (h->ws.open ? 8u : 0u)
                                 | (h->tx_room ? 16u : 0u));
+      bool    what  = net_event_what(i, h);  /* before the interrupt that sends the
+                                                Beeb to look */
       if (raise && h->state != NET_ST_FREE
-          && (h->rx_count != net_ev_seen[i].rx || h->state != net_ev_seen[i].state
+          && (what || h->rx_count != net_ev_seen[i].rx || h->state != net_ev_seen[i].state
               || flags != net_ev_seen[i].flags))
          net_event(i);
       net_ev_seen[i].rx    = h->rx_count;
@@ -2880,6 +3008,7 @@ static void net_service_poll(void)
          returns a clean bit-7-clear result and BUSY always clears. */
    }
 
+   net_event_open_poll();
    net_event_scan(true);
    if (service_latch_pending(&net_latch)) {
       uint32_t cp, addr;
@@ -3033,6 +3162,8 @@ void net_service_init(uint8_t instance, uint8_t address)
       net_ev_base = address;
       Pi1MHz_Register_Memory(WRITE_FRED, address + NET_EV_PENDING, net_ev_write);
       Pi1MHz_Register_Memory(WRITE_FRED, address + NET_EV_IRQ, net_ev_write);
+      for (unsigned int k = NET_EV_OPENED; k < NET_EV_REGISTERS; k++)
+         Pi1MHz_Register_Memory(WRITE_FRED, address + k, net_ev_write);
       Pi1MHz_MemoryWrite((uint32_t)address + NET_EV_ID, NET_EV_ID_VALUE);
    }
 }

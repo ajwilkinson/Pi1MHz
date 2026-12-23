@@ -25,6 +25,7 @@ library came first so the ABI could be shaken out from the Beeb side.
 | `NETTEL`   | N: device   | `TELNET://` session (firmware IAC filter) |
 | `NETWS`    | WebSocket   | `WS://` / `WSS://` terminal, whole messages (commands 66–68) |
 | `NETEVT`   | events      | WebSocket messages by interrupt while BASIC does something else |
+| `ONNET`    | events      | the same with procedures that run by themselves: BASIC II and the [NetEvent ROM](../netevent-rom/README.md) |
 | `NETAUN`   | AUN/Econet  | immediate ops: machine peek, `*NOTIFY`, peek, poke |
 
 The N: device (`FNurl_open("SCHEME://host/path")` then `FNurl_read`/`FNurl_write`)

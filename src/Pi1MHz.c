@@ -169,7 +169,7 @@ static emulator_list emulator[] = {
    /* IP sockets on the services port (commands 45-79). After wifi and aun so
       its poll runs once lwIP has drained inbound frames; off unless
       net_enable=1 in Pi1MHz.cfg.  The address is its event registers,
-      &FC18-&FC1A. */
+      &FC18-&FC1E. */
    {"net",net_service_init, 0x18, 1 },
    /* Off unless wifi_service_enable=1 in Pi1MHz.cfg (checked in its init). */
    {"WiFiSvc",wifi_service_init, 0x00, 1 },
